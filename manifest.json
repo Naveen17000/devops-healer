@@ -1,0 +1,47 @@
+{
+  "display_information": {
+    "name": "DevOps Healer",
+    "description": "Monitoring, alerting, and automated remediation for your infrastructure — inside Slack.",
+    "background_color": "#1a1d21",
+    "long_description": "DevOps Healer unifies metrics and logs into a conversational Slack interface. It summarizes server and container health on demand, alerts incident channels on events (OOM, crashes, high load), and runs confirmation-gated remediation playbooks (restart, scale, clear cache, open ticket) to reduce MTTR. Reasoning is powered by Gemini; infrastructure actions are exposed as MCP tools; live workspace context is pulled via Real-Time Search."
+  },
+  "features": {
+    "bot_user": {
+      "display_name": "devops-healer",
+      "always_online": true
+    },
+    "slash_commands": [
+      {
+        "command": "/devops",
+        "description": "Query infra status or run a remediation playbook",
+        "usage_hint": "status <instance> | help",
+        "should_escape": false
+      }
+    ]
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": [
+        "app_mentions:read",
+        "channels:history",
+        "chat:write",
+        "commands",
+        "groups:history",
+        "im:history",
+        "im:write",
+        "users:read"
+      ]
+    }
+  },
+  "settings": {
+    "event_subscriptions": {
+      "bot_events": ["app_mention", "message.im"]
+    },
+    "interactivity": {
+      "is_enabled": true
+    },
+    "socket_mode_enabled": true,
+    "org_deploy_enabled": true,
+    "token_rotation_enabled": false
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "name": "devops-healer",
+  "version": "0.1.0",
+  "description": "Slack-driven DevOps agent: monitoring + remediation over MCP, reasoning with Gemini (Vercel AI SDK), live workspace context via Slack RTS.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "tsx watch src/app.ts",
+    "mcp": "tsx src/mcp/server.ts",
+    "mock:prom": "tsx src/dev/mock-prometheus.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/app.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@ai-sdk/google": "^1.2.0",
+    "@modelcontextprotocol/sdk": "^1.10.0",
+    "@slack/bolt": "^4.2.0",
+    "@slack/types": "^2.14.0",
+    "@slack/web-api": "^7.8.0",
+    "ai": "^4.3.0",
+    "dotenv": "^16.4.5",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}
