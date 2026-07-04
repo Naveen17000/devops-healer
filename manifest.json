@@ -10,6 +10,11 @@
       "display_name": "devops-healer",
       "always_online": true
     },
+    "app_home": {
+      "home_tab_enabled": true,
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    },
     "slash_commands": [
       {
         "command": "/devops",
@@ -35,7 +40,7 @@
   },
   "settings": {
     "event_subscriptions": {
-      "bot_events": ["app_mention", "message.im"]
+      "bot_events": ["app_mention", "message.im", "app_home_opened"]
     },
     "interactivity": {
       "is_enabled": true

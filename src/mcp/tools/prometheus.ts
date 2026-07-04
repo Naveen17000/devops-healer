@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { instantQuery, scalarQuery } from '../../telemetry/prometheus.js';
+import { resolveServer } from '../../registry/store.js';
 
 /** Strip characters that could break out of a PromQL label matcher. */
 function safeLabel(value: string): string {
@@ -43,10 +44,16 @@ export function registerPrometheusTools(server: McpServer): void {
     {
       instance: z
         .string()
-        .describe('node_exporter instance label, e.g. "10.0.0.5:9100" or "server-1"'),
+        .describe(
+          'A registered server name/id, or a raw node_exporter instance label, e.g. "web-1" or "10.0.0.5:9100"',
+        ),
     },
     async ({ instance }) => {
-      const i = safeLabel(instance);
+      // If this matches a registered server, use its Prometheus label (falling
+      // back to its host); otherwise treat the argument as a raw label.
+      const server = resolveServer(instance);
+      const label = server?.prometheusInstance ?? server?.host ?? instance;
+      const i = safeLabel(label);
       try {
         const [cpu, mem, disk, uptime] = await Promise.all([
           scalarQuery(

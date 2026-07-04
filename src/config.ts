@@ -26,6 +26,20 @@ const schema = z.object({
 
   REMEDIATION_DRY_RUN: boolish(true),
   RTS_ENABLED: boolish(true),
+
+  // --- Server registry + SSH health monitoring ---
+  // Absolute or relative path to the JSON registry of managed servers.
+  SERVERS_FILE: z.string().default('data/servers.json'),
+  // Secret used to encrypt per-server passwords at rest (AES-256-GCM). If unset,
+  // passwords are stored in plaintext and a warning is logged.
+  APP_SECRET: z.string().optional(),
+  // Default SSH username applied when a server row leaves it blank.
+  SSH_DEFAULT_USER: z.string().optional(),
+  // Per-connection SSH timeout in milliseconds.
+  SSH_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  // Background health monitor: poll every server on this cadence.
+  HEALTH_MONITOR_ENABLED: boolish(true),
+  HEALTH_CHECK_INTERVAL: z.coerce.number().int().positive().default(60_000),
 });
 
 const parsed = schema.safeParse(process.env);

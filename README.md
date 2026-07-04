@@ -6,6 +6,7 @@ A Slack-driven DevOps agent: monitoring + automated remediation in a conversatio
 - **Tools:** infrastructure capabilities exposed over **MCP** (Model Context Protocol)
 - **Context:** live workspace context via Slack **Real-Time Search** (RTS)
 - **UI:** Slack **Block Kit** + **Bolt for JavaScript/TypeScript**
+- **Dashboard:** Slack **App Home** tab to add/configure servers and watch live SSH connectivity + uptime
 
 Built for the *Slack Agent for Organizations* hackathon track.
 
@@ -57,9 +58,30 @@ The Slack app is configured from [`manifest.json`](./manifest.json) (scopes, the
 npm run dev      # starts the Bolt app (Socket Mode) + spawns the MCP server
 ```
 
+### Server dashboard (App Home)
+
+Open the app's **Home** tab in Slack to manage the servers it monitors:
+
+- **➕ Add Server** — name, host/IP, SSH port, username, auth method, optional tags,
+  and an optional Prometheus `instance` label. Each row shows live **SSH
+  connectivity** (🟢/🔴), **uptime**, and load, refreshed by a background monitor
+  and re-published to your Home tab automatically.
+- **Check now / Edit / Remove** buttons per server.
+
+The registry is stored in `SERVERS_FILE` (default `data/servers.json`) and is the
+source of truth for `/devops status <name>` and the `list_servers` MCP tool.
+
+**SSH auth model.** By default the app's host public key is assumed to be deployed
+on the target, so it connects with just **username + host** using the SSH agent
+(`SSH_AUTH_SOCK`) or a default key in `~/.ssh`. Servers that need a **password**
+store it encrypted at rest with `APP_SECRET` (AES-256-GCM); without `APP_SECRET`
+passwords fall back to plaintext and a warning is logged. The monitor cadence,
+timeout, and default user are configured via the `HEALTH_*` / `SSH_*` env vars in
+`.env.example`.
+
 Then in Slack:
 
-- `/devops status <instance>` — health snapshot for a host
+- `/devops status <instance>` — health snapshot for a host (accepts a registered name)
 - `/devops why is server-2 slow?` — natural-language triage
 - `@DevOps Healer summarize cluster health` — mention in any channel
 - DM the bot directly
@@ -85,6 +107,9 @@ npm run mcp
 
 - **Remediation execution is stubbed** (`src/mcp/tools/remediation.ts`). Wire SSH
   (`ssh2`) and/or `@kubernetes/client-node` in `execute()` before disarming dry-run.
+  (`ssh2` is already used for read-only health checks in `src/health/ssh.ts`.)
+- **Health check history is in-memory only** — results reset on restart. Persisting
+  a `checks` history (and a standalone web view) are natural next steps.
 - **RTS** uses `assistant.search.context`; confirm the method name + required scope
   for your app's AI-app configuration. Toggle with `RTS_ENABLED`.
 - **Pinned versions:** `ai@^4` + `@ai-sdk/google@^1` (the MCP-client + `maxSteps`

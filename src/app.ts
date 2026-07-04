@@ -4,6 +4,26 @@ import { config } from './config.js';
 import { runAgent, callTool, shutdownAgent } from './agent/core.js';
 import { searchWorkspaceContext } from './slack/rts.js';
 import { answerBlocks } from './slack/blockkit.js';
+import {
+  HOME_ACTIONS,
+  SERVER_MODAL_CALLBACK,
+  buildServerModal,
+  parseServerModal,
+  publishHome,
+} from './slack/home.js';
+import {
+  addServer,
+  getServer,
+  removeServer,
+  updateServer,
+} from './registry/store.js';
+import {
+  checkAll,
+  checkNow,
+  onUpdate,
+  startMonitor,
+  stopMonitor,
+} from './health/monitor.js';
 
 const { App, LogLevel } = bolt;
 
@@ -59,7 +79,8 @@ app.command('/devops', async ({ command, ack, respond, client }) => {
 app.event('app_mention', async ({ event, client, say }) => {
   const text = event.text.replace(/<@[^>]+>/g, '').trim();
   const blocks = await answer(text || 'help', client);
-  await say({ blocks, thread_ts: event.thread_ts ?? event.ts });
+  // Reply in-channel; only stay in a thread if the mention was itself threaded.
+  await say(event.thread_ts ? { blocks, thread_ts: event.thread_ts } : { blocks });
 });
 
 // --- Direct messages ---------------------------------------------------------
@@ -111,14 +132,109 @@ app.action('incident_diagnose', async ({ ack, body, respond, client }) => {
   await respond({ blocks: await answer(`Diagnose the health of ${system} and explain likely causes.`, client) });
 });
 
+// --- App Home dashboard: server registry + SSH health -----------------------
+
+// Users who have opened the Home tab this session; we re-publish to them when
+// the monitor produces fresh results so the dashboard updates on its own.
+const homeUsers = new Set<string>();
+
+app.event('app_home_opened', async ({ event, client }) => {
+  console.error(`[home] app_home_opened tab=${event.tab} user=${event.user}`);
+  if (event.tab !== 'home') return;
+  homeUsers.add(event.user);
+  await publishHome(client, event.user);
+  console.error(`[home] published dashboard for ${event.user}`);
+});
+
+// Re-render every open Home tab whenever health results change.
+onUpdate(() => {
+  for (const userId of homeUsers) {
+    void publishHome(app.client, userId);
+  }
+});
+
+// Open the Add Server modal.
+app.action(HOME_ACTIONS.add, async ({ ack, body, client }) => {
+  await ack();
+  await client.views.open({
+    trigger_id: (body as { trigger_id: string }).trigger_id,
+    view: buildServerModal(),
+  });
+});
+
+// Open the Edit modal pre-filled for the chosen server.
+app.action(HOME_ACTIONS.edit, async ({ ack, body, client }) => {
+  await ack();
+  const id = (body as { actions: { value: string }[] }).actions[0].value;
+  const server = getServer(id);
+  if (!server) return;
+  await client.views.open({
+    trigger_id: (body as { trigger_id: string }).trigger_id,
+    view: buildServerModal(server),
+  });
+});
+
+// Re-check one server immediately.
+app.action(HOME_ACTIONS.check, async ({ ack, body }) => {
+  await ack();
+  const id = (body as { actions: { value: string }[] }).actions[0].value;
+  const server = getServer(id);
+  if (server) await checkNow(server); // onUpdate() re-publishes the home view
+});
+
+// Remove a server (button carries a confirm dialog).
+app.action(HOME_ACTIONS.remove, async ({ ack, body, client }) => {
+  await ack();
+  const id = (body as { actions: { value: string }[] }).actions[0].value;
+  removeServer(id);
+  await publishHome(client, (body as { user: { id: string } }).user.id);
+});
+
+// Manual full refresh.
+app.action(HOME_ACTIONS.refresh, async ({ ack, body, client }) => {
+  await ack();
+  await checkAll(); // onUpdate() re-publishes, but publish once now for responsiveness
+  await publishHome(client, (body as { user: { id: string } }).user.id);
+});
+
+// Add/Edit modal submitted.
+app.view(SERVER_MODAL_CALLBACK, async ({ ack, body, view, client }) => {
+  const { id, input } = parseServerModal(view);
+
+  const errors: Record<string, string> = {};
+  if (!input.name) errors.f_name = 'Name is required.';
+  if (!input.host) errors.f_host = 'Host / IP is required.';
+  if (input.authMethod === 'password' && !input.password && !id) {
+    errors.f_password = 'Password is required for password auth.';
+  }
+  if (Object.keys(errors).length) {
+    await ack({ response_action: 'errors', errors });
+    return;
+  }
+
+  await ack();
+  let saved;
+  try {
+    saved = id ? updateServer(id, input) : addServer(input);
+  } catch (e) {
+    console.error('[home] save failed:', (e as Error).message);
+    return;
+  }
+  // Re-check the affected server and refresh the submitter's Home tab.
+  void checkNow(saved);
+  await publishHome(client, body.user.id);
+});
+
 // --- Boot --------------------------------------------------------------------
 (async () => {
   await app.start();
+  startMonitor();
   console.error('⚡️ DevOps Healer is running' + (config.SLACK_SOCKET_MODE ? ' (Socket Mode)' : ''));
 })();
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, async () => {
+    stopMonitor();
     await shutdownAgent().catch(() => {});
     process.exit(0);
   });

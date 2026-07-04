@@ -5,3 +5,6 @@ dist/
 *.log
 .DS_Store
 .slack/
+
+# Server registry (may hold host details / encrypted secrets)
+data/
