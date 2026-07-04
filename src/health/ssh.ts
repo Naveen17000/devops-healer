@@ -6,18 +6,32 @@ import { config } from '../config.js';
 import { getServerPassword, type Server } from '../registry/store.js';
 
 /**
- * SSH reachability + liveness check for a managed server.
+ * SSH access to managed servers: a low-level `runCommand` (used by the allowlist
+ * playbooks) and a `checkServer` liveness probe built on top of it.
  *
  * Default auth is credential-less to us: the app host's public key is already
- * deployed on the target, so we let ssh2 authenticate via the running SSH agent
+ * deployed on the target, so ssh2 authenticates via the running SSH agent
  * (SSH_AUTH_SOCK) or a default private key on disk. A server configured for
- * password auth uses its decrypted stored password instead.
+ * password auth uses its decrypted stored password, including answering
+ * keyboard-interactive (PAM) prompts the way the `ssh` CLI does.
  *
- * The check opens a connection and runs `cat /proc/uptime` (uptime seconds) plus
- * a `uptime` parse for load average — cheap, read-only, and universally present
- * on Linux hosts. Everything is bounded by SSH_TIMEOUT_MS so a black-holed host
- * can't wedge the monitor loop.
+ * Everything is bounded by SSH_TIMEOUT_MS so a black-holed host can't wedge a
+ * caller. Command output is capped so we never dump megabytes into the LLM.
  */
+
+const MAX_OUTPUT_CHARS = 8_000;
+
+export interface CommandResult {
+  /** True only when the remote command exited 0. */
+  ok: boolean;
+  /** Remote exit code, or null if the command never ran (connect/timeout error). */
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  /** Connection/auth/timeout-level failure (distinct from a non-zero exit code). */
+  error?: string;
+  durationMs: number;
+}
 
 export interface SshCheckResult {
   reachable: boolean;
@@ -50,9 +64,7 @@ function buildAuth(server: Server): Record<string, unknown> {
       throw new Error('Password auth configured but no password is stored.');
     }
     // tryKeyboard lets us also satisfy servers that offer keyboard-interactive
-    // (PAM) instead of the plain `password` method — the same path the `ssh`
-    // CLI uses when it prompts you for a password. The interactive prompts are
-    // answered in checkServer's keyboard-interactive handler.
+    // (PAM) instead of the plain `password` method.
     return { password, tryKeyboard: true };
   }
 
@@ -67,93 +79,51 @@ function buildAuth(server: Server): Record<string, unknown> {
   );
 }
 
-function parseLoad1(uptimeOutput: string): number | null {
-  const m = uptimeOutput.match(/load average[s]?:\s*([\d.]+)/i);
-  return m ? Number(m[1]) : null;
-}
-
-function parseUptimeSeconds(procUptime: string): number | null {
-  const first = parseFloat(procUptime.trim().split(/\s+/)[0]);
-  return Number.isFinite(first) ? Math.round(first) : null;
-}
-
-export function checkServer(server: Server): Promise<SshCheckResult> {
-  const startedAt = Date.now();
-  const timeoutMs = config.SSH_TIMEOUT_MS;
-
-  return new Promise<SshCheckResult>((resolvePromise) => {
+/** Open an authenticated SSH connection. Resolves on `ready`; caller must `end()`. */
+function openConnection(server: Server, timeoutMs: number): Promise<Client> {
+  return new Promise((resolve, reject) => {
     const conn = new Client();
     let settled = false;
-
-    const finish = (partial: Omit<SshCheckResult, 'latencyMs' | 'checkedAt'>) => {
+    const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
       try {
         conn.end();
       } catch {
-        /* already closing */
+        /* ignore */
       }
-      resolvePromise({
-        ...partial,
-        latencyMs: Date.now() - startedAt,
-        checkedAt: new Date().toISOString(),
-      });
-    };
-
-    const fail = (message: string) =>
-      finish({ reachable: false, uptimeSeconds: null, load1: null, error: message });
-
-    const timer = setTimeout(
-      () => fail(`Timed out after ${timeoutMs}ms`),
-      timeoutMs,
-    );
-
-    conn.on('ready', () => {
-      // Run both reads in one shell invocation to keep it to a single channel.
-      conn.exec(
-        'cat /proc/uptime; echo "---"; uptime',
-        (err, stream) => {
-          if (err) return fail(`exec failed: ${err.message}`);
-          let out = '';
-          stream
-            .on('close', () => {
-              const [procUptime = '', uptimeOut = ''] = out.split('---');
-              finish({
-                reachable: true,
-                uptimeSeconds: parseUptimeSeconds(procUptime),
-                load1: parseLoad1(uptimeOut),
-              });
-            })
-            .on('data', (d: Buffer) => {
-              out += d.toString();
-            });
-          // stderr is non-fatal here; ignore it.
-          stream.stderr.on('data', () => {});
-        },
-      );
-    });
-
-    conn.on('error', (err) => fail(err.message));
+      reject(new Error(`Timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
 
     let auth: Record<string, unknown>;
     try {
       auth = buildAuth(server);
     } catch (e) {
-      return fail((e as Error).message);
+      clearTimeout(timer);
+      return reject(e as Error);
     }
 
-    // Answer keyboard-interactive prompts with the stored password so PAM-based
-    // servers authenticate the same way the `ssh` CLI does.
     if (auth.tryKeyboard && typeof auth.password === 'string') {
       const pw = auth.password;
-      conn.on(
-        'keyboard-interactive',
-        (_name, _instr, _lang, prompts, finish) => {
-          finish(prompts.map(() => pw));
-        },
+      conn.on('keyboard-interactive', (_n, _i, _l, prompts, finish) =>
+        finish(prompts.map(() => pw)),
       );
     }
+
+    conn.on('ready', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(conn);
+    });
+    // Also swallows post-ready errors (settled=true makes this a no-op) so ssh2
+    // never throws on an unhandled 'error' event.
+    conn.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
 
     try {
       conn.connect({
@@ -164,7 +134,139 @@ export function checkServer(server: Server): Promise<SshCheckResult> {
         ...auth,
       });
     } catch (e) {
-      fail((e as Error).message);
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(e as Error);
     }
   });
+}
+
+function cap(s: string): string {
+  return s.length > MAX_OUTPUT_CHARS
+    ? s.slice(0, MAX_OUTPUT_CHARS) + `\n…[truncated, ${s.length} chars total]`
+    : s;
+}
+
+/** Run one command on a server over SSH and capture stdout/stderr/exit code. */
+export async function runCommand(
+  server: Server,
+  command: string,
+  timeoutMs: number = config.SSH_TIMEOUT_MS,
+): Promise<CommandResult> {
+  const start = Date.now();
+  let conn: Client;
+  try {
+    conn = await openConnection(server, timeoutMs);
+  } catch (e) {
+    return {
+      ok: false,
+      code: null,
+      stdout: '',
+      stderr: '',
+      error: (e as Error).message,
+      durationMs: Date.now() - start,
+    };
+  }
+
+  return new Promise<CommandResult>((resolve) => {
+    let settled = false;
+    const finish = (r: Omit<CommandResult, 'durationMs'>) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        conn.end();
+      } catch {
+        /* ignore */
+      }
+      resolve({ ...r, durationMs: Date.now() - start });
+    };
+    const timer = setTimeout(
+      () =>
+        finish({
+          ok: false,
+          code: null,
+          stdout: '',
+          stderr: '',
+          error: `Command timed out after ${timeoutMs}ms`,
+        }),
+      timeoutMs,
+    );
+
+    conn.on('error', (err) =>
+      finish({ ok: false, code: null, stdout: '', stderr: '', error: err.message }),
+    );
+
+    conn.exec(command, (err, stream) => {
+      if (err) {
+        return finish({
+          ok: false,
+          code: null,
+          stdout: '',
+          stderr: '',
+          error: `exec failed: ${err.message}`,
+        });
+      }
+      let stdout = '';
+      let stderr = '';
+      stream
+        .on('close', (code: number | null) => {
+          finish({
+            ok: (code ?? 1) === 0,
+            code: code ?? null,
+            stdout: cap(stdout),
+            stderr: cap(stderr),
+          });
+        })
+        .on('data', (d: Buffer) => {
+          stdout += d.toString();
+        });
+      stream.stderr.on('data', (d: Buffer) => {
+        stderr += d.toString();
+      });
+    });
+  });
+}
+
+function parseLoad1(uptimeOutput: string): number | null {
+  const m = uptimeOutput.match(/load average[s]?:\s*([\d.]+)/i);
+  return m ? Number(m[1]) : null;
+}
+
+function parseUptimeSeconds(procUptime: string): number | null {
+  const first = parseFloat(procUptime.trim().split(/\s+/)[0]);
+  return Number.isFinite(first) ? Math.round(first) : null;
+}
+
+/** SSH reachability + liveness probe: connects and reads uptime + load. */
+export async function checkServer(server: Server): Promise<SshCheckResult> {
+  const r = await runCommand(
+    server,
+    'cat /proc/uptime; echo "---"; uptime',
+    config.SSH_TIMEOUT_MS,
+  );
+  const checkedAt = new Date().toISOString();
+
+  // A connection-level error means SSH itself is unreachable. A non-zero exit
+  // code with output still means we authenticated, so the host is reachable.
+  if (r.error) {
+    return {
+      reachable: false,
+      latencyMs: r.durationMs,
+      uptimeSeconds: null,
+      load1: null,
+      error: r.error,
+      checkedAt,
+    };
+  }
+
+  const [procUptime = '', uptimeOut = ''] = r.stdout.split('---');
+  return {
+    reachable: true,
+    latencyMs: r.durationMs,
+    uptimeSeconds: parseUptimeSeconds(procUptime),
+    load1: parseLoad1(uptimeOut),
+    checkedAt,
+  };
 }

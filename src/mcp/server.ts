@@ -3,6 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { registerPrometheusTools } from './tools/prometheus.js';
 import { registerRemediationTools } from './tools/remediation.js';
 import { registerServerTools } from './tools/servers.js';
+import { registerExecTools } from './tools/exec.js';
 
 /**
  * Standalone MCP server exposing DevOps Healer's tools over stdio.
@@ -23,6 +24,7 @@ export function buildServer(): McpServer {
   registerPrometheusTools(server);
   registerRemediationTools(server);
   registerServerTools(server);
+  registerExecTools(server);
 
   return server;
 }

@@ -105,9 +105,20 @@ npm run mcp
 
 ## Notes / TODO
 
-- **Remediation execution is stubbed** (`src/mcp/tools/remediation.ts`). Wire SSH
-  (`ssh2`) and/or `@kubernetes/client-node` in `execute()` before disarming dry-run.
-  (`ssh2` is already used for read-only health checks in `src/health/ssh.ts`.)
+- **Server command execution is allowlist-only.** The agent can run only the
+  named playbooks in `src/health/playbooks.ts` (via the `list_playbooks` /
+  `run_playbook` MCP tools) — never arbitrary shell. Playbook arguments (e.g. a
+  systemd unit name) are strictly validated, so nothing can be injected through a
+  parameter. Read-only playbooks run freely — storage (`disk_usage`), memory
+  (`memory`), performance (`cpu_top`, `uptime`), ports (`listening_ports`,
+  `port_check`), services (`service_status`, `service_logs`, `running_services`),
+  and Docker (`docker_ps`, `docker_ps_all`, `docker_stats`, `docker_logs`).
+  Mutating ones (`restart_service`, `start_service`, `stop_service`,
+  `docker_restart`) respect `REMEDIATION_DRY_RUN` and the confirmation rules in
+  the system prompt. Extend capabilities by adding entries to `PLAYBOOKS`.
+- **The `remediation.ts` tools are still stubbed** (`execute()` throws unless
+  dry-run). They can be pointed at `runCommand`/`runPlaybook` in `src/health/`
+  now that SSH execution exists.
 - **Health check history is in-memory only** — results reset on restart. Persisting
   a `checks` history (and a standalone web view) are natural next steps.
 - **RTS** uses `assistant.search.context`; confirm the method name + required scope

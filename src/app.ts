@@ -45,22 +45,32 @@ const HELP = [
   'I never run a state-changing action without your explicit confirmation.',
 ].join('\n');
 
+/** A Slack message payload: Block Kit blocks plus a plain-text fallback. */
+type Reply = { blocks: ReturnType<typeof answerBlocks>; text: string };
+
+/** Build a message with a `text` fallback (used for notifications / screen readers). */
+function reply(markdown: string): Reply {
+  // Slack's top-level `text` is shown where blocks can't render; keep it short.
+  const flat = markdown.replace(/\s+/g, ' ').trim().slice(0, 200);
+  return { blocks: answerBlocks(markdown), text: flat || 'DevOps Healer' };
+}
+
 /**
  * Shared pipeline: pull live workspace context via RTS, run the Gemini agent
- * over the MCP tools, return Block Kit blocks. Errors degrade to a readable
- * message rather than a silent failure.
+ * over the MCP tools, return a Slack reply (blocks + text fallback). Errors
+ * degrade to a readable message rather than a silent failure.
  */
-async function answer(userText: string, client: WebClient) {
+async function answer(userText: string, client: WebClient): Promise<Reply> {
   try {
     const workspaceContext = await searchWorkspaceContext(client, userText);
     const result = await runAgent({ userText, workspaceContext });
     if (result.steps.length) {
       console.error('[audit] tools used:', JSON.stringify(result.steps));
     }
-    return answerBlocks(result.text || '_(no response)_');
+    return reply(result.text || '_(no response)_');
   } catch (err) {
     console.error('[agent] error:', err);
-    return answerBlocks(`:x: Sorry — I hit an error: ${(err as Error).message}`);
+    return reply(`:x: Sorry — I hit an error: ${(err as Error).message}`);
   }
 }
 
@@ -69,27 +79,40 @@ app.command('/devops', async ({ command, ack, respond, client }) => {
   await ack();
   const text = command.text.trim();
   if (!text || text === 'help') {
-    await respond({ blocks: answerBlocks(HELP) });
+    await respond(reply(HELP));
     return;
   }
-  await respond({ blocks: await answer(text, client) });
+  await respond(await answer(text, client));
 });
 
 // --- @mention ----------------------------------------------------------------
 app.event('app_mention', async ({ event, client, say }) => {
+  console.error(
+    `[msg] app_mention channel=${event.channel} thread_ts=${event.thread_ts ?? 'none'}`,
+  );
   const text = event.text.replace(/<@[^>]+>/g, '').trim();
-  const blocks = await answer(text || 'help', client);
+  const res = await answer(text || 'help', client);
   // Reply in-channel; only stay in a thread if the mention was itself threaded.
-  await say(event.thread_ts ? { blocks, thread_ts: event.thread_ts } : { blocks });
+  await say(event.thread_ts ? { ...res, thread_ts: event.thread_ts } : res);
 });
 
 // --- Direct messages ---------------------------------------------------------
 app.message(async ({ message, client, say }) => {
+  console.error(
+    `[msg] message subtype=${(message as { subtype?: string }).subtype ?? 'none'} ` +
+      `channel_type=${(message as { channel_type?: string }).channel_type} ` +
+      `thread_ts=${(message as { thread_ts?: string }).thread_ts ?? 'none'}`,
+  );
   // Only handle plain user DMs; ignore edits, joins, bot echoes, etc.
   if (message.subtype || message.channel_type !== 'im') return;
   const text = (message as { text?: string }).text?.trim();
   if (!text) return;
-  await say({ blocks: await answer(text, client) });
+  const res = await answer(text, client);
+  // Slack renders this app's DM as an assistant (Chat/History) thread. Reply
+  // INTO the incoming thread so the answer shows in the Chat pane the user is
+  // reading, instead of posting as a new top-level thread in History.
+  const m = message as { ts: string; thread_ts?: string };
+  await say({ ...res, thread_ts: m.thread_ts ?? m.ts });
 });
 
 // --- Remediation confirm / dismiss ------------------------------------------
@@ -105,11 +128,9 @@ app.action('remediation_confirm', async ({ ack, body, respond }) => {
   }
   try {
     const result = await callTool(payload.tool, payload.args);
-    await respond({
-      blocks: answerBlocks(
-        `:white_check_mark: *Ran ${payload.title ?? payload.tool}*\n\`\`\`${result}\`\`\``,
-      ),
-    });
+    await respond(
+      reply(`:white_check_mark: *Ran ${payload.title ?? payload.tool}*\n\`\`\`${result}\`\`\``),
+    );
   } catch (err) {
     await respond({ text: `:x: Action failed: ${(err as Error).message}` });
   }
@@ -129,7 +150,7 @@ app.action('incident_ack', async ({ ack, respond }) => {
 app.action('incident_diagnose', async ({ ack, body, respond, client }) => {
   await ack();
   const system = (body as { actions: { value: string }[] }).actions[0].value;
-  await respond({ blocks: await answer(`Diagnose the health of ${system} and explain likely causes.`, client) });
+  await respond(await answer(`Diagnose the health of ${system} and explain likely causes.`, client));
 });
 
 // --- App Home dashboard: server registry + SSH health -----------------------
@@ -140,7 +161,9 @@ const homeUsers = new Set<string>();
 
 app.event('app_home_opened', async ({ event, client }) => {
   console.error(`[home] app_home_opened tab=${event.tab} user=${event.user}`);
-  if (event.tab !== 'home') return;
+  // Publish for the Home tab. Some clients send tab=undefined; only the
+  // explicit 'messages' tab should be skipped.
+  if (event.tab === 'messages') return;
   homeUsers.add(event.user);
   await publishHome(client, event.user);
   console.error(`[home] published dashboard for ${event.user}`);
