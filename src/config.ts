@@ -58,6 +58,11 @@ const schema = z.object({
   SERVERS_FILE: z.string().default('data/servers.json'),
   // Workspace key that inherits the legacy global registry on first run.
   LEGACY_SERVERS_WORKSPACE: z.string().optional(),
+  // Per-workspace monitoring settings (alert channel, thresholds, digest).
+  SETTINGS_DIR: z.string().default('data/settings'),
+  // The app's own SSH identity (ed25519). Generated on first use; its public key
+  // is shown in the dashboard so users can authorize the bot on their servers.
+  IDENTITY_FILE: z.string().default('data/identity.json'),
   // Secret used to encrypt per-server passwords at rest (AES-256-GCM). If unset,
   // passwords are stored in plaintext and a warning is logged.
   APP_SECRET: z.string().optional(),

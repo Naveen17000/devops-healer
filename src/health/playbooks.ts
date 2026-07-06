@@ -240,6 +240,7 @@ export async function runPlaybook(
   serverRef: string,
   id: string,
   args: PlaybookArgs = {},
+  opts: { force?: boolean } = {},
 ): Promise<RunPlaybookOutcome> {
   const pb = PLAYBOOKS[id];
   if (!pb) {
@@ -252,7 +253,9 @@ export async function runPlaybook(
 
   const command = pb.build(args); // validates args; throws on bad input
 
-  if (pb.mutating && config.REMEDIATION_DRY_RUN) {
+  // A mutating playbook only runs when dry-run is off, OR when a human explicitly
+  // confirmed it (opts.force — set by the Slack Confirm button, never by the LLM).
+  if (pb.mutating && config.REMEDIATION_DRY_RUN && !opts.force) {
     return {
       server: srv.name,
       playbook: id,

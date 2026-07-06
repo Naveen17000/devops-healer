@@ -25,7 +25,17 @@ import { safeWorkspaceKey } from './workspace.js';
  * + rename) so a crash mid-write can never truncate a registry.
  */
 
-export type AuthMethod = 'key' | 'password';
+/**
+ * How the app authenticates SSH to a server:
+ *  - `password`   — a stored (encrypted) password.
+ *  - `privatekey` — a stored (encrypted) private key the user pasted, for a
+ *                   server the app doesn't otherwise have access to.
+ *  - `botkey`     — the app's own generated key (user adds the bot's public key
+ *                   to the server's authorized_keys); falls back to an SSH agent
+ *                   or a default key on the host if present.
+ * Legacy rows may carry `key`; treat it as `botkey` (see resolveAuthMethod).
+ */
+export type AuthMethod = 'password' | 'privatekey' | 'botkey';
 
 export interface Server {
   id: string;
@@ -34,8 +44,12 @@ export interface Server {
   port: number;
   user: string;
   authMethod: AuthMethod;
-  /** Encrypted-at-rest form (prefixed). Present only when authMethod === 'password'. */
+  /** Encrypted-at-rest password. Present only when authMethod === 'password'. */
   password?: string;
+  /** Encrypted-at-rest private key (PEM). Present only for authMethod === 'privatekey'. */
+  privateKey?: string;
+  /** Encrypted-at-rest passphrase for the private key, if any. */
+  passphrase?: string;
   /** node_exporter `instance` label, if it differs from host. */
   prometheusInstance?: string;
   tags?: string[];
@@ -52,8 +66,18 @@ export interface ServerInput {
   authMethod?: AuthMethod;
   /** Plaintext password; encrypted by the store before it touches disk. */
   password?: string;
+  /** Plaintext private key (PEM); encrypted by the store before it touches disk. */
+  privateKey?: string;
+  /** Plaintext passphrase for the private key; encrypted before storage. */
+  passphrase?: string;
   prometheusInstance?: string;
   tags?: string[];
+}
+
+/** Resolve a server's auth method, mapping the legacy `key` value to `botkey`. */
+export function resolveAuthMethod(server: Server): AuthMethod {
+  const m = server.authMethod as string;
+  return m === 'password' || m === 'privatekey' || m === 'botkey' ? m : 'botkey';
 }
 
 const dir = resolve(config.SERVERS_DIR);
@@ -192,24 +216,42 @@ export function resolveServer(ws: string, idOrName: string): Server | undefined 
 function normalize(input: ServerInput, existing?: Server): {
   authMethod: AuthMethod;
   password?: string;
+  privateKey?: string;
+  passphrase?: string;
 } {
-  const authMethod = input.authMethod ?? existing?.authMethod ?? 'key';
-  if (authMethod !== 'password') {
-    return { authMethod, password: undefined };
+  const authMethod = input.authMethod ?? existing?.authMethod ?? 'botkey';
+
+  if (authMethod === 'password') {
+    // Encrypt a freshly provided password, else keep the existing (already
+    // encrypted) one on an edit that left the field blank.
+    const password =
+      input.password && input.password.length > 0
+        ? encryptSecret(input.password)
+        : existing?.password;
+    return { authMethod, password };
   }
-  // Password auth: encrypt a freshly provided password, otherwise keep the
-  // existing (already-encrypted) one on an edit that left the field blank.
-  const password =
-    input.password && input.password.length > 0
-      ? encryptSecret(input.password)
-      : existing?.password;
-  return { authMethod, password };
+
+  if (authMethod === 'privatekey') {
+    const providedKey = Boolean(input.privateKey && input.privateKey.length > 0);
+    const privateKey = providedKey ? encryptSecret(input.privateKey!) : existing?.privateKey;
+    // A new passphrase replaces; blank-on-new-key clears; blank-on-edit keeps.
+    const passphrase =
+      input.passphrase && input.passphrase.length > 0
+        ? encryptSecret(input.passphrase)
+        : providedKey
+          ? undefined
+          : existing?.passphrase;
+    return { authMethod, privateKey, passphrase };
+  }
+
+  // botkey — no stored secrets; the app uses its own identity key.
+  return { authMethod };
 }
 
 export function addServer(ws: string, input: ServerInput): Server {
   const servers = load(ws).slice();
   const now = new Date().toISOString();
-  const { authMethod, password } = normalize(input);
+  const { authMethod, password, privateKey, passphrase } = normalize(input);
   const server: Server = {
     id: uniqueId(slugify(input.name), servers),
     name: input.name.trim(),
@@ -218,6 +260,8 @@ export function addServer(ws: string, input: ServerInput): Server {
     user: (input.user || config.SSH_DEFAULT_USER || '').trim(),
     authMethod,
     ...(password ? { password } : {}),
+    ...(privateKey ? { privateKey } : {}),
+    ...(passphrase ? { passphrase } : {}),
     ...(input.prometheusInstance
       ? { prometheusInstance: input.prometheusInstance.trim() }
       : {}),
@@ -236,7 +280,7 @@ export function updateServer(ws: string, id: string, input: ServerInput): Server
   if (idx === -1) throw new Error(`No server with id "${id}".`);
 
   const existing = servers[idx];
-  const { authMethod, password } = normalize(input, existing);
+  const { authMethod, password, privateKey, passphrase } = normalize(input, existing);
   const updated: Server = {
     ...existing,
     name: input.name.trim(),
@@ -248,9 +292,13 @@ export function updateServer(ws: string, id: string, input: ServerInput): Server
     tags: input.tags && input.tags.length ? input.tags : undefined,
     updatedAt: new Date().toISOString(),
   };
-  // Assign password explicitly so switching to key-auth clears it.
+  // Assign secrets explicitly so switching auth method clears the unused ones.
   if (password) updated.password = password;
   else delete updated.password;
+  if (privateKey) updated.privateKey = privateKey;
+  else delete updated.privateKey;
+  if (passphrase) updated.passphrase = passphrase;
+  else delete updated.passphrase;
 
   servers[idx] = updated;
   persist(ws, servers);
@@ -269,4 +317,16 @@ export function removeServer(ws: string, id: string): boolean {
 export function getServerPassword(server: Server): string | undefined {
   if (server.authMethod !== 'password' || !server.password) return undefined;
   return decryptSecret(server.password);
+}
+
+/** Decrypt a server's stored private key (PEM) for use by the SSH client. */
+export function getServerPrivateKey(server: Server): string | undefined {
+  if (!server.privateKey) return undefined;
+  return decryptSecret(server.privateKey);
+}
+
+/** Decrypt a server's stored private-key passphrase, if any. */
+export function getServerPassphrase(server: Server): string | undefined {
+  if (!server.passphrase) return undefined;
+  return decryptSecret(server.passphrase);
 }

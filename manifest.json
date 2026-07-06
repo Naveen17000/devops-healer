@@ -30,6 +30,20 @@
         "usage_hint": "status <instance> | help",
         "should_escape": false
       }
+    ],
+    "shortcuts": [
+      {
+        "name": "Diagnose with DevOps Healer",
+        "type": "message",
+        "callback_id": "diagnose_message",
+        "description": "Investigate the host or service referenced in this message"
+      },
+      {
+        "name": "Check a server",
+        "type": "global",
+        "callback_id": "check_server",
+        "description": "Run a health check on a registered server"
+      }
     ]
   },
   "oauth_config": {

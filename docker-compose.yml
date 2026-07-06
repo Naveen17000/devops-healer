@@ -37,6 +37,8 @@ services:
   # domain or open ports. Enable with:  docker compose --profile tunnel up -d
   # Read the assigned https://…trycloudflare.com URL from:  docker compose logs tunnel
   # then register <that-url>/slack/oauth_redirect in your Slack app.
+  # NOTE: quick-tunnel URLs are EPHEMERAL — fine for local testing, not for the
+  # judging window. For a stable URL use the `edge` profile below instead.
   tunnel:
     image: cloudflare/cloudflared:latest
     profiles: ["tunnel"]
@@ -45,5 +47,27 @@ services:
     depends_on:
       - app
 
+  # Stable HTTPS edge for a public VM (Oracle Always Free, etc): Caddy terminates
+  # TLS with a Let's Encrypt cert for your DuckDNS hostname and proxies to the app.
+  # Enable with:  docker compose --profile edge up -d --build
+  # Requires APP_DOMAIN in .env and open inbound 80/443. See docs/deploy-oracle.md.
+  caddy:
+    image: caddy:2
+    profiles: ["edge"]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      APP_DOMAIN: "${APP_DOMAIN:?set APP_DOMAIN (your DuckDNS hostname) in .env}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - app
+
 volumes:
   healer-data:
+  caddy-data:
+  caddy-config:

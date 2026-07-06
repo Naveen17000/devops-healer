@@ -23,6 +23,9 @@ RUN npm ci --omit=dev && npm cache clean --force
 # Compiled app.
 COPY --from=build /app/dist ./dist
 
+# Brand assets served by the HTTP routes (logo / icon on the landing + Slack pages).
+COPY assets ./assets
+
 # Persistent data (server registry + OAuth installations) lives here; mount a
 # volume over it. Owned by the unprivileged `node` user that the base image ships.
 RUN mkdir -p /app/data && chown -R node:node /app

@@ -1,7 +1,15 @@
 import type { WebClient } from '@slack/web-api';
 import type { KnownBlock, HomeView, ModalView } from '@slack/types';
 import { config } from '../config.js';
-import { listServers, type Server, type ServerInput } from '../registry/store.js';
+import {
+  listServers,
+  resolveAuthMethod,
+  type AuthMethod,
+  type Server,
+  type ServerInput,
+} from '../registry/store.js';
+import { getAppPublicKey } from '../registry/identity.js';
+import { DEFAULT_SETTINGS, getSettings, type WorkspaceSettings } from '../registry/settings.js';
 import { getResult } from '../health/monitor.js';
 import type { SshCheckResult } from '../health/ssh.js';
 
@@ -18,10 +26,13 @@ export const HOME_ACTIONS = {
   check: 'server_check',
   // Per-row "⋮" overflow menu; its selected value encodes `edit:<id>` / `remove:<id>`.
   menu: 'server_menu',
+  settings: 'open_monitoring_settings',
 } as const;
 
 export const SERVER_MODAL_CALLBACK = 'server_modal';
 export const REMOVE_MODAL_CALLBACK = 'server_remove_confirm';
+export const SETTINGS_MODAL_CALLBACK = 'monitoring_settings_modal';
+export const CHECK_MODAL_CALLBACK = 'check_server_modal';
 
 /** Encode/decode the overflow menu option value (`action:serverId`). */
 export function menuValue(action: 'edit' | 'remove', id: string): string {
@@ -40,9 +51,17 @@ const F = {
   user: 'f_user',
   auth: 'f_auth',
   password: 'f_password',
+  privatekey: 'f_privatekey',
+  passphrase: 'f_passphrase',
   prom: 'f_prom',
   tags: 'f_tags',
 } as const;
+
+const AUTH_LABELS: Record<AuthMethod, string> = {
+  botkey: 'Bot SSH key (add the bot key to your server)',
+  privatekey: 'Private key (paste below)',
+  password: 'Password',
+};
 
 // --- formatting helpers ------------------------------------------------------
 
@@ -79,7 +98,8 @@ function statusDetail(r: SshCheckResult | undefined): string {
     return `${r.error ?? 'unknown error'} · checked ${fmtAgo(r.checkedAt)}`;
   }
   const load = r.load1 === null ? '' : ` · load ${r.load1}`;
-  return `up ${fmtUptime(r.uptimeSeconds)}${load} · ${r.latencyMs}ms · checked ${fmtAgo(
+  const disk = r.diskPercent === null ? '' : ` · disk ${r.diskPercent}%`;
+  return `up ${fmtUptime(r.uptimeSeconds)}${load}${disk} · ${r.latencyMs}ms · checked ${fmtAgo(
     r.checkedAt,
   )}`;
 }
@@ -157,23 +177,23 @@ export function buildHomeView(ws: string): HomeView {
           ...(unknown ? [`${unknown} unchecked`] : []),
         ].join('  ·  ');
 
-  // Branded header: logo as a section accessory when a public asset URL exists
-  // (Block Kit image elements need a public URL); plain text header otherwise.
-  const headerBlock: KnownBlock = config.APP_BASE_URL
-    ? {
-        type: 'section',
-        text: { type: 'mrkdwn', text: '*DevOps Healer*  ·  Servers' },
-        accessory: {
-          type: 'image',
-          image_url: `${config.APP_BASE_URL}/icon.png`,
-          alt_text: 'DevOps Healer',
-        },
-      }
-    : { type: 'header', text: { type: 'plain_text', text: 'DevOps Healer · Servers' } };
+  // Masthead: a bold title header with the logo as a small chip leading the
+  // summary line. Block Kit can't center images and a section-accessory image
+  // floats awkwardly to the corner, so the icon rides inline in the context row
+  // (and is simply omitted when no public asset URL is configured).
+  const brandContext: KnownBlock = {
+    type: 'context',
+    elements: config.APP_BASE_URL
+      ? [
+          { type: 'image', image_url: `${config.APP_BASE_URL}/icon.png`, alt_text: 'DevOps Healer' },
+          { type: 'mrkdwn', text: summary },
+        ]
+      : [{ type: 'mrkdwn', text: summary }],
+  };
 
   const blocks: KnownBlock[] = [
-    headerBlock,
-    { type: 'context', elements: [{ type: 'mrkdwn', text: summary }] },
+    { type: 'header', text: { type: 'plain_text', text: 'DevOps Healer · Servers' } },
+    brandContext,
     {
       type: 'actions',
       elements: [
@@ -190,11 +210,33 @@ export function buildHomeView(ws: string): HomeView {
         },
       ],
     },
+    monitoringBlock(ws),
     { type: 'divider' },
     ...servers.flatMap((s) => serverBlocks(ws, s)),
   ];
 
   return { type: 'home', blocks };
+}
+
+/** A one-line summary of this workspace's monitoring config + a Configure button. */
+function monitoringBlock(ws: string): KnownBlock {
+  const s = getSettings(ws);
+  const on = s.alertsEnabled && s.alertChannel;
+  const alerts = on ? `on → <#${s.alertChannel}>` : 'off';
+  const digest =
+    s.digestEnabled && s.alertChannel ? `on · ${String(s.digestHourUtc).padStart(2, '0')}:00 UTC` : 'off';
+  return {
+    type: 'section',
+    text: {
+      type: 'mrkdwn',
+      text: `*Monitoring*   Alerts: ${alerts}   ·   Digest: ${digest}   ·   thresholds: load > ${s.loadThreshold}, disk > ${s.diskThreshold}%`,
+    },
+    accessory: {
+      type: 'button',
+      text: { type: 'plain_text', text: 'Configure' },
+      action_id: HOME_ACTIONS.settings,
+    },
+  };
 }
 
 /** Publish the home view for one user, scoped to their workspace. Errors are logged, never thrown. */
@@ -264,9 +306,9 @@ export function buildRemoveModal(server: Server): ModalView {
 /** Build the add-or-edit modal. Pass a server to pre-fill for editing. */
 export function buildServerModal(server?: Server): ModalView {
   const editing = Boolean(server);
-  const authInitial = server?.authMethod ?? 'key';
-  const authOption = (v: 'key' | 'password', label: string) => ({
-    text: { type: 'plain_text' as const, text: label },
+  const authInitial: AuthMethod = server ? resolveAuthMethod(server) : 'botkey';
+  const authOpt = (v: AuthMethod) => ({
+    text: { type: 'plain_text' as const, text: AUTH_LABELS[v] },
     value: v,
   });
 
@@ -311,14 +353,15 @@ export function buildServerModal(server?: Server): ModalView {
         element: {
           type: 'static_select',
           action_id: 'value',
-          initial_option: authOption(
-            authInitial,
-            authInitial === 'password' ? 'Password' : 'SSH key (agent / default key)',
-          ),
-          options: [
-            authOption('key', 'SSH key (agent / default key)'),
-            authOption('password', 'Password'),
-          ],
+          initial_option: authOpt(authInitial),
+          options: [authOpt('botkey'), authOpt('privatekey'), authOpt('password')],
+        },
+      },
+      {
+        type: 'section',
+        text: {
+          type: 'mrkdwn',
+          text: `*Using "Bot SSH key"?* Add this line to \`~/.ssh/authorized_keys\` on your server so it trusts the bot:\n\`\`\`${getAppPublicKey()}\`\`\``,
         },
       },
       textInput({
@@ -326,8 +369,32 @@ export function buildServerModal(server?: Server): ModalView {
         label: 'Password',
         optional: true,
         hint: editing
-          ? 'Only for password auth. Leave blank to keep the current password.'
+          ? 'Only for Password auth. Leave blank to keep the current password.'
           : 'Only required when auth method is Password.',
+      }),
+      {
+        type: 'input',
+        block_id: F.privatekey,
+        optional: true,
+        label: { type: 'plain_text', text: 'Private key (PEM)' },
+        hint: {
+          type: 'plain_text',
+          text: editing
+            ? 'Only for Private key auth. Leave blank to keep the current key.'
+            : 'Only for Private key auth. Paste the full OpenSSH private key.',
+        },
+        element: {
+          type: 'plain_text_input',
+          action_id: 'value',
+          multiline: true,
+          placeholder: { type: 'plain_text', text: '-----BEGIN OPENSSH PRIVATE KEY-----' },
+        },
+      },
+      textInput({
+        blockId: F.passphrase,
+        label: 'Key passphrase',
+        optional: true,
+        hint: 'Only if your private key is passphrase-protected.',
       }),
       textInput({
         blockId: F.prom,
@@ -353,7 +420,12 @@ export function buildServerModal(server?: Server): ModalView {
  * Slack view_submission state shape we read from. Every input in this modal uses
  * `action_id: 'value'`, so a field lives at `values[blockId].value`.
  */
-type Cell = { value?: string | null; selected_option?: { value?: string } | null };
+type Cell = {
+  value?: string | null;
+  selected_option?: { value?: string } | null;
+  selected_options?: { value?: string }[] | null;
+  selected_conversation?: string | null;
+};
 type ViewState = { values: Record<string, Record<string, Cell>> };
 
 /** Parse a submitted server modal into a ServerInput. Returns the edited id too. */
@@ -369,8 +441,9 @@ export function parseServerModal(view: {
   const port = portRaw ? Number(portRaw) : undefined;
   const tagsRaw = str(F.tags);
   const authMethod =
-    (cell(F.auth)?.selected_option?.value as 'key' | 'password' | undefined) ??
-    'key';
+    (cell(F.auth)?.selected_option?.value as AuthMethod | undefined) ?? 'botkey';
+  // Preserve the private key exactly (only strip if entirely blank).
+  const rawKey = cell(F.privatekey)?.value;
 
   const input: ServerInput = {
     name: str(F.name),
@@ -379,10 +452,157 @@ export function parseServerModal(view: {
     user: str(F.user) || undefined,
     authMethod,
     password: str(F.password) || undefined,
+    privateKey: rawKey && rawKey.trim() ? rawKey : undefined,
+    passphrase: str(F.passphrase) || undefined,
     prometheusInstance: str(F.prom) || undefined,
     tags: tagsRaw
       ? tagsRaw.split(',').map((t) => t.trim()).filter(Boolean)
       : undefined,
   };
   return { id: view.private_metadata ?? '', input };
+}
+
+// --- monitoring settings modal -----------------------------------------------
+
+const SF = { channel: 's_channel', toggles: 's_toggles', load: 's_load', disk: 's_disk', hour: 's_hour' } as const;
+
+/** Build the monitoring settings modal, pre-filled from the workspace's settings. */
+export function buildSettingsModal(s: WorkspaceSettings): ModalView {
+  const toggleOptions = [
+    { text: { type: 'plain_text' as const, text: 'Post incident alerts to the channel' }, value: 'alerts' },
+    { text: { type: 'plain_text' as const, text: 'Post a daily health digest' }, value: 'digest' },
+  ];
+  const initial = toggleOptions.filter(
+    (o) => (o.value === 'alerts' && s.alertsEnabled) || (o.value === 'digest' && s.digestEnabled),
+  );
+  return {
+    type: 'modal',
+    callback_id: SETTINGS_MODAL_CALLBACK,
+    title: { type: 'plain_text', text: 'Monitoring' },
+    submit: { type: 'plain_text', text: 'Save' },
+    close: { type: 'plain_text', text: 'Cancel' },
+    blocks: [
+      {
+        type: 'section',
+        text: {
+          type: 'mrkdwn',
+          text: 'Proactive monitoring for *this workspace*. The bot posts incident alerts and an optional daily digest to the channel you choose.',
+        },
+      },
+      {
+        type: 'input',
+        block_id: SF.channel,
+        optional: true,
+        label: { type: 'plain_text', text: 'Alert channel' },
+        hint: { type: 'plain_text', text: 'Invite the bot to this channel so it can post there.' },
+        element: {
+          type: 'conversations_select',
+          action_id: 'value',
+          ...(s.alertChannel ? { initial_conversation: s.alertChannel } : {}),
+          filter: { include: ['public', 'private'], exclude_bot_users: true },
+          placeholder: { type: 'plain_text', text: 'Pick a channel' },
+        },
+      },
+      {
+        type: 'input',
+        block_id: SF.toggles,
+        optional: true,
+        label: { type: 'plain_text', text: 'What to post' },
+        element: {
+          type: 'checkboxes',
+          action_id: 'value',
+          ...(initial.length ? { initial_options: initial } : {}),
+          options: toggleOptions,
+        },
+      },
+      textInput({
+        blockId: SF.load,
+        label: 'High-load threshold (1-min load average)',
+        initial: String(s.loadThreshold),
+        optional: true,
+      }),
+      textInput({
+        blockId: SF.disk,
+        label: 'Disk-full threshold (%)',
+        initial: String(s.diskThreshold),
+        optional: true,
+      }),
+      textInput({
+        blockId: SF.hour,
+        label: 'Daily digest hour (UTC, 0–23)',
+        initial: String(s.digestHourUtc),
+        optional: true,
+      }),
+    ],
+  };
+}
+
+// --- "Check a server" global-shortcut modal ----------------------------------
+
+/** Modal for the global "Check a server" shortcut: pick a registered server. */
+export function buildCheckModal(servers: Server[]): ModalView {
+  if (!servers.length) {
+    return {
+      type: 'modal',
+      callback_id: CHECK_MODAL_CALLBACK,
+      title: { type: 'plain_text', text: 'Check a server' },
+      close: { type: 'plain_text', text: 'Close' },
+      blocks: [
+        {
+          type: 'section',
+          text: {
+            type: 'mrkdwn',
+            text: 'No servers are registered in this workspace yet. Add one from the *DevOps Healer* Home tab first.',
+          },
+        },
+      ],
+    };
+  }
+  return {
+    type: 'modal',
+    callback_id: CHECK_MODAL_CALLBACK,
+    title: { type: 'plain_text', text: 'Check a server' },
+    submit: { type: 'plain_text', text: 'Check' },
+    close: { type: 'plain_text', text: 'Cancel' },
+    blocks: [
+      {
+        type: 'input',
+        block_id: 'c_server',
+        label: { type: 'plain_text', text: 'Server' },
+        element: {
+          type: 'static_select',
+          action_id: 'value',
+          options: servers.map((s) => ({
+            text: { type: 'plain_text', text: `${s.name} (${s.host})`.slice(0, 75) },
+            value: s.id,
+          })),
+        },
+      },
+    ],
+  };
+}
+
+/** The server id chosen in the check modal, or '' if none. */
+export function parseCheckModal(view: { state: ViewState }): string {
+  return view.state.values.c_server?.value?.selected_option?.value ?? '';
+}
+
+/** Parse the settings modal submission into a settings patch. */
+export function parseSettingsModal(view: { state: ViewState }): Partial<WorkspaceSettings> {
+  const v = view.state.values;
+  const cell = (block: string): Cell | undefined => v[block]?.value;
+  const num = (block: string, def: number, min: number, max: number): number => {
+    const raw = cell(block)?.value?.trim();
+    const n = raw ? Number(raw) : NaN;
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def;
+  };
+  const toggles = (cell(SF.toggles)?.selected_options ?? []).map((o) => o.value);
+  return {
+    alertChannel: cell(SF.channel)?.selected_conversation ?? undefined,
+    alertsEnabled: toggles.includes('alerts'),
+    digestEnabled: toggles.includes('digest'),
+    loadThreshold: num(SF.load, DEFAULT_SETTINGS.loadThreshold, 0.1, 1000),
+    diskThreshold: num(SF.disk, DEFAULT_SETTINGS.diskThreshold, 1, 100),
+    digestHourUtc: Math.round(num(SF.hour, DEFAULT_SETTINGS.digestHourUtc, 0, 23)),
+  };
 }

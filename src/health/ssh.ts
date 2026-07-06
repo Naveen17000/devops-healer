@@ -3,7 +3,14 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from 'ssh2';
 import { config } from '../config.js';
-import { getServerPassword, type Server } from '../registry/store.js';
+import {
+  getServerPassphrase,
+  getServerPassword,
+  getServerPrivateKey,
+  resolveAuthMethod,
+  type Server,
+} from '../registry/store.js';
+import { getAppPrivateKey } from '../registry/identity.js';
 
 /**
  * SSH access to managed servers: a low-level `runCommand` (used by the allowlist
@@ -40,6 +47,8 @@ export interface SshCheckResult {
   uptimeSeconds: number | null;
   /** 1-minute load average, if parseable. */
   load1: number | null;
+  /** Root-filesystem usage %, from `df -P /`. Null if it couldn't be read. */
+  diskPercent: number | null;
   error?: string;
   checkedAt: string;
 }
@@ -58,25 +67,36 @@ function defaultPrivateKey(): Buffer | undefined {
 }
 
 function buildAuth(server: Server): Record<string, unknown> {
-  if (server.authMethod === 'password') {
+  const method = resolveAuthMethod(server);
+
+  if (method === 'password') {
     const password = getServerPassword(server);
     if (!password) {
-      throw new Error('Password auth configured but no password is stored.');
+      throw new Error('Password auth is configured but no password is stored.');
     }
     // tryKeyboard lets us also satisfy servers that offer keyboard-interactive
     // (PAM) instead of the plain `password` method.
     return { password, tryKeyboard: true };
   }
 
-  // Key auth: prefer the SSH agent, fall back to a default private key file.
+  if (method === 'privatekey') {
+    const privateKey = getServerPrivateKey(server);
+    if (!privateKey) {
+      throw new Error('Private-key auth is configured but no key is stored.');
+    }
+    const passphrase = getServerPassphrase(server);
+    return { privateKey, ...(passphrase ? { passphrase } : {}) };
+  }
+
+  // botkey: prefer a host SSH agent or default key if present, otherwise use the
+  // app's own generated identity key (whose public key the user authorized on
+  // their server). This never throws — the identity key is always available.
   if (process.env.SSH_AUTH_SOCK) {
     return { agent: process.env.SSH_AUTH_SOCK };
   }
   const key = defaultPrivateKey();
   if (key) return { privateKey: key };
-  throw new Error(
-    'No SSH agent (SSH_AUTH_SOCK) and no default key in ~/.ssh — cannot authenticate.',
-  );
+  return { privateKey: getAppPrivateKey() };
 }
 
 /** Open an authenticated SSH connection. Resolves on `ready`; caller must `end()`. */
@@ -239,11 +259,17 @@ function parseUptimeSeconds(procUptime: string): number | null {
   return Number.isFinite(first) ? Math.round(first) : null;
 }
 
-/** SSH reachability + liveness probe: connects and reads uptime + load. */
+/** Root-fs usage % from a `df -P /` last line, e.g. "... 90% /" -> 90. */
+function parseDiskPercent(dfOutput: string): number | null {
+  const m = dfOutput.match(/(\d{1,3})%/);
+  return m ? Number(m[1]) : null;
+}
+
+/** SSH reachability + liveness probe: connects and reads uptime, load, and disk. */
 export async function checkServer(server: Server): Promise<SshCheckResult> {
   const r = await runCommand(
     server,
-    'cat /proc/uptime; echo "---"; uptime',
+    'cat /proc/uptime; echo "---"; uptime; echo "---"; df -P / | tail -1',
     config.SSH_TIMEOUT_MS,
   );
   const checkedAt = new Date().toISOString();
@@ -256,17 +282,19 @@ export async function checkServer(server: Server): Promise<SshCheckResult> {
       latencyMs: r.durationMs,
       uptimeSeconds: null,
       load1: null,
+      diskPercent: null,
       error: r.error,
       checkedAt,
     };
   }
 
-  const [procUptime = '', uptimeOut = ''] = r.stdout.split('---');
+  const [procUptime = '', uptimeOut = '', dfOut = ''] = r.stdout.split('---');
   return {
     reachable: true,
     latencyMs: r.durationMs,
     uptimeSeconds: parseUptimeSeconds(procUptime),
     load1: parseLoad1(uptimeOut),
+    diskPercent: parseDiskPercent(dfOut),
     checkedAt,
   };
 }

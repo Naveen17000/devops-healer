@@ -1,0 +1,16 @@
+# HTTPS edge for DevOps Healer on a public VM (e.g. Oracle Always Free).
+#
+# Caddy terminates TLS with an automatic Let's Encrypt certificate for your
+# DuckDNS hostname and reverse-proxies to the app container. This is what gives
+# judges a stable `https://<name>.duckdns.org` OAuth + install URL.
+#
+# APP_DOMAIN is read from the environment (set it in .env), e.g.
+#   APP_DOMAIN=devops-healer.duckdns.org
+#
+# Requirements: DNS for APP_DOMAIN points at this VM's public IP, and inbound
+# TCP 80 + 443 are open (Oracle Security List / NSG *and* the host firewall).
+
+{$APP_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:3000
+}
