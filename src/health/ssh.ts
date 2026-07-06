@@ -1,9 +1,8 @@
-import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { Client } from 'ssh2';
 import { config } from '../config.js';
 import {
+  getServerBotPrivateKey,
   getServerPassphrase,
   getServerPassword,
   getServerPrivateKey,
@@ -16,11 +15,15 @@ import { getAppPrivateKey } from '../registry/identity.js';
  * SSH access to managed servers: a low-level `runCommand` (used by the allowlist
  * playbooks) and a `checkServer` liveness probe built on top of it.
  *
- * Default auth is credential-less to us: the app host's public key is already
- * deployed on the target, so ssh2 authenticates via the running SSH agent
- * (SSH_AUTH_SOCK) or a default private key on disk. A server configured for
- * password auth uses its decrypted stored password, including answering
- * keyboard-interactive (PAM) prompts the way the `ssh` CLI does.
+ * Auth is resolved per server (see buildAuth): a `botkey` server authenticates
+ * with its OWN generated private key, whose public half the user authorized in
+ * the host's authorized_keys; legacy botkey rows fall back to the app's global
+ * identity key. Password / private-key servers use their decrypted stored
+ * credentials (password auth also answers keyboard-interactive PAM prompts).
+ *
+ * Every connect verifies the host key (see openConnection): the fingerprint is
+ * pinned on first use and a later mismatch aborts the connection, so a swapped
+ * or MITM'd host is refused rather than silently trusted (trust-on-first-use).
  *
  * Everything is bounded by SSH_TIMEOUT_MS so a black-holed host can't wedge a
  * caller. Command output is capped so we never dump megabytes into the LLM.
@@ -38,6 +41,8 @@ export interface CommandResult {
   /** Connection/auth/timeout-level failure (distinct from a non-zero exit code). */
   error?: string;
   durationMs: number;
+  /** OpenSSH SHA256 fingerprint of the host key seen this connect (if we handshook). */
+  hostFingerprint?: string;
 }
 
 export interface SshCheckResult {
@@ -51,19 +56,14 @@ export interface SshCheckResult {
   diskPercent: number | null;
   error?: string;
   checkedAt: string;
+  /** OpenSSH SHA256 fingerprint of the host key seen this connect (if we handshook). */
+  hostFingerprint?: string;
 }
 
-/** Read the first default private key we can find, for agent-less environments. */
-function defaultPrivateKey(): Buffer | undefined {
-  const candidates = ['id_ed25519', 'id_ecdsa', 'id_rsa'];
-  for (const name of candidates) {
-    try {
-      return readFileSync(join(homedir(), '.ssh', name));
-    } catch {
-      // keep looking
-    }
-  }
-  return undefined;
+/** OpenSSH-style SHA256 fingerprint of a raw SSH public-key blob (e.g. a host key). */
+function fingerprintOf(hostKey: Buffer): string {
+  const digest = createHash('sha256').update(hostKey).digest('base64').replace(/=+$/, '');
+  return `SHA256:${digest}`;
 }
 
 function buildAuth(server: Server): Record<string, unknown> {
@@ -88,22 +88,33 @@ function buildAuth(server: Server): Record<string, unknown> {
     return { privateKey, ...(passphrase ? { passphrase } : {}) };
   }
 
-  // botkey: prefer a host SSH agent or default key if present, otherwise use the
-  // app's own generated identity key (whose public key the user authorized on
-  // their server). This never throws — the identity key is always available.
-  if (process.env.SSH_AUTH_SOCK) {
-    return { agent: process.env.SSH_AUTH_SOCK };
-  }
-  const key = defaultPrivateKey();
-  if (key) return { privateKey: key };
-  return { privateKey: getAppPrivateKey() };
+  // botkey: authenticate deterministically with THIS server's own generated key,
+  // whose public half the user authorized in the host's authorized_keys. Legacy
+  // botkey rows created before per-server keys fall back to the app's global
+  // identity key. We intentionally do NOT probe SSH_AUTH_SOCK or ~/.ssh/id_* on
+  // the app host — that made auth depend on the host's ambient state and risked
+  // presenting a different key than the one shown to the user.
+  const perServerKey = getServerBotPrivateKey(server);
+  return { privateKey: perServerKey ?? getAppPrivateKey() };
 }
 
-/** Open an authenticated SSH connection. Resolves on `ready`; caller must `end()`. */
-function openConnection(server: Server, timeoutMs: number): Promise<Client> {
+/**
+ * Open an authenticated SSH connection. Resolves on `ready` with the connection
+ * and the host-key fingerprint observed during the handshake; caller must `end()`.
+ *
+ * Host-key verification is trust-on-first-use: if the server has a pinned
+ * fingerprint we refuse a mismatch (swapped host / MITM); otherwise we accept
+ * and report the fingerprint so the caller can pin it.
+ */
+function openConnection(
+  server: Server,
+  timeoutMs: number,
+): Promise<{ conn: Client; observedFingerprint: string | null }> {
   return new Promise((resolve, reject) => {
     const conn = new Client();
     let settled = false;
+    let observedFingerprint: string | null = null;
+    let hostKeyMismatch = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
@@ -134,15 +145,24 @@ function openConnection(server: Server, timeoutMs: number): Promise<Client> {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(conn);
+      resolve({ conn, observedFingerprint });
     });
     // Also swallows post-ready errors (settled=true makes this a no-op) so ssh2
-    // never throws on an unhandled 'error' event.
+    // never throws on an unhandled 'error' event. A refused host key surfaces
+    // here too — we translate it into an explicit, actionable message.
     conn.on('error', (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      reject(err);
+      reject(
+        hostKeyMismatch
+          ? new Error(
+              `Host key verification failed for ${server.host}: the server's SSH key changed ` +
+                `(pinned ${server.hostFingerprint}, saw ${observedFingerprint}). If this host was ` +
+                `legitimately rebuilt, edit the server (its pin clears when the host changes) to re-pin.`,
+            )
+          : err,
+      );
     });
 
     try {
@@ -151,6 +171,17 @@ function openConnection(server: Server, timeoutMs: number): Promise<Client> {
         port: server.port,
         username: server.user,
         readyTimeout: timeoutMs,
+        // Trust-on-first-use: record the fingerprint the first time, refuse a
+        // later mismatch. `key` is the raw host public-key blob.
+        hostVerifier: (key: Buffer, verify: (valid: boolean) => void) => {
+          observedFingerprint = fingerprintOf(key);
+          if (server.hostFingerprint && observedFingerprint !== server.hostFingerprint) {
+            hostKeyMismatch = true;
+            verify(false);
+          } else {
+            verify(true);
+          }
+        },
         ...auth,
       });
     } catch (e) {
@@ -176,8 +207,11 @@ export async function runCommand(
 ): Promise<CommandResult> {
   const start = Date.now();
   let conn: Client;
+  let observedFingerprint: string | null = null;
   try {
-    conn = await openConnection(server, timeoutMs);
+    const opened = await openConnection(server, timeoutMs);
+    conn = opened.conn;
+    observedFingerprint = opened.observedFingerprint;
   } catch (e) {
     return {
       ok: false,
@@ -191,7 +225,7 @@ export async function runCommand(
 
   return new Promise<CommandResult>((resolve) => {
     let settled = false;
-    const finish = (r: Omit<CommandResult, 'durationMs'>) => {
+    const finish = (r: Omit<CommandResult, 'durationMs' | 'hostFingerprint'>) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -200,7 +234,11 @@ export async function runCommand(
       } catch {
         /* ignore */
       }
-      resolve({ ...r, durationMs: Date.now() - start });
+      resolve({
+        ...r,
+        durationMs: Date.now() - start,
+        ...(observedFingerprint ? { hostFingerprint: observedFingerprint } : {}),
+      });
     };
     const timer = setTimeout(
       () =>
@@ -285,6 +323,7 @@ export async function checkServer(server: Server): Promise<SshCheckResult> {
       diskPercent: null,
       error: r.error,
       checkedAt,
+      ...(r.hostFingerprint ? { hostFingerprint: r.hostFingerprint } : {}),
     };
   }
 
@@ -296,5 +335,6 @@ export async function checkServer(server: Server): Promise<SshCheckResult> {
     load1: parseLoad1(uptimeOut),
     diskPercent: parseDiskPercent(dfOut),
     checkedAt,
+    ...(r.hostFingerprint ? { hostFingerprint: r.hostFingerprint } : {}),
   };
 }

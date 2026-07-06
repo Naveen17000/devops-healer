@@ -24,6 +24,8 @@ export const HOME_ACTIONS = {
   add: 'server_add',
   refresh: 'server_refresh_all',
   check: 'server_check',
+  // Opens the "Authorize access" modal (one-liner + Test access) for a botkey server.
+  authorize: 'server_authorize',
   // Per-row "⋮" overflow menu; its selected value encodes `edit:<id>` / `remove:<id>`.
   menu: 'server_menu',
   settings: 'open_monitoring_settings',
@@ -33,6 +35,9 @@ export const SERVER_MODAL_CALLBACK = 'server_modal';
 export const REMOVE_MODAL_CALLBACK = 'server_remove_confirm';
 export const SETTINGS_MODAL_CALLBACK = 'monitoring_settings_modal';
 export const CHECK_MODAL_CALLBACK = 'check_server_modal';
+export const AUTHORIZE_MODAL_CALLBACK = 'authorize_access_modal';
+/** The "Test access" button inside the authorize modal. */
+export const AUTHORIZE_TEST_ACTION = 'authorize_test';
 
 /** Encode/decode the overflow menu option value (`action:serverId`). */
 export function menuValue(action: 'edit' | 'remove', id: string): string {
@@ -139,6 +144,18 @@ function serverBlocks(ws: string, server: Server): KnownBlock[] {
           action_id: HOME_ACTIONS.check,
           value: server.id,
         },
+        // Only botkey servers have a key to authorize; password/private-key
+        // servers already carry their own credential.
+        ...(resolveAuthMethod(server) === 'botkey'
+          ? [
+              {
+                type: 'button' as const,
+                text: { type: 'plain_text' as const, text: 'Authorize access' },
+                action_id: HOME_ACTIONS.authorize,
+                value: server.id,
+              },
+            ]
+          : []),
         {
           type: 'overflow',
           action_id: HOME_ACTIONS.menu,
@@ -361,7 +378,10 @@ export function buildServerModal(server?: Server): ModalView {
         type: 'section',
         text: {
           type: 'mrkdwn',
-          text: `*Using "Bot SSH key"?* Add this line to \`~/.ssh/authorized_keys\` on your server so it trusts the bot:\n\`\`\`${getAppPublicKey()}\`\`\``,
+          text:
+            editing && server?.botPublicKey
+              ? `*Bot SSH key* — authorize this server by running on the host:\n\`\`\`${authorizeOneLiner(server.botPublicKey)}\`\`\`\nOr use *Authorize access → Test access* on the server row.`
+              : '*Bot SSH key* (recommended) — the app authenticates with its own key, so nothing secret leaves your host. After you add the server, click *Authorize access* on its row for a one-line command that grants the bot access.',
         },
       },
       textInput({
@@ -413,6 +433,80 @@ export function buildServerModal(server?: Server): ModalView {
         hint: 'Comma-separated.',
       }),
     ],
+  };
+}
+
+// --- authorize-access modal --------------------------------------------------
+
+/** The copy-paste command that grants the bot key access on a host. */
+export function authorizeOneLiner(publicKey: string): string {
+  return `mkdir -p ~/.ssh && echo "${publicKey}" >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
+}
+
+/**
+ * The public key to authorize for a server: its own per-server key, or (for
+ * legacy botkey rows created before per-server keys) the app's global identity
+ * key, which is what those hosts actually trust.
+ */
+function authorizeKeyFor(server: Server): string {
+  return server.botPublicKey ?? getAppPublicKey();
+}
+
+/**
+ * The "Authorize access" modal: shows the one-line command that adds this
+ * server's bot key to the host's authorized_keys, plus a Test-access button.
+ * `testResult` renders the outcome of the last test (via views.update) so the
+ * user gets an in-place ✅/❌ without leaving the modal.
+ */
+export function buildAuthorizeModal(
+  server: Server,
+  testResult?: { ok: boolean; message: string },
+): ModalView {
+  const blocks: KnownBlock[] = [
+    {
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text:
+          `*Authorize the bot on ${server.name}*  (\`${server.host}:${server.port}\`, user \`${server.user || '—'}\`)\n\n` +
+          `Run this on the host as the \`${server.user || 'SSH'}\` user — it adds the bot's public key to \`authorized_keys\`. No private key ever leaves your server.`,
+      },
+    },
+    {
+      type: 'section',
+      text: { type: 'mrkdwn', text: `\`\`\`${authorizeOneLiner(authorizeKeyFor(server))}\`\`\`` },
+    },
+    {
+      type: 'actions',
+      elements: [
+        {
+          type: 'button',
+          style: 'primary',
+          text: { type: 'plain_text', text: 'Test access' },
+          action_id: AUTHORIZE_TEST_ACTION,
+          value: server.id,
+        },
+      ],
+    },
+  ];
+  if (testResult) {
+    blocks.push({
+      type: 'context',
+      elements: [
+        {
+          type: 'mrkdwn',
+          text: `${testResult.ok ? ':white_check_mark:' : ':x:'} ${testResult.message}`,
+        },
+      ],
+    });
+  }
+  return {
+    type: 'modal',
+    callback_id: AUTHORIZE_MODAL_CALLBACK,
+    private_metadata: server.id,
+    title: { type: 'plain_text', text: 'Authorize access' },
+    close: { type: 'plain_text', text: 'Done' },
+    blocks,
   };
 }
 

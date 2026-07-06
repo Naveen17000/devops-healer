@@ -10,6 +10,7 @@ import {
 import { join, resolve } from 'node:path';
 import { config } from '../config.js';
 import { decryptSecret, encryptSecret } from './crypto.js';
+import { generateKeypair } from './identity.js';
 import { safeWorkspaceKey } from './workspace.js';
 
 /**
@@ -50,6 +51,22 @@ export interface Server {
   privateKey?: string;
   /** Encrypted-at-rest passphrase for the private key, if any. */
   passphrase?: string;
+  /**
+   * Per-server bot key (authMethod === 'botkey'). Each server gets its own
+   * ed25519 keypair so one leaked key never exposes other servers. The public
+   * key is stored in the clear (it's meant to be shown and authorized); the
+   * private key is encrypted at rest like other secrets. Legacy botkey rows may
+   * lack these — SSH falls back to the global identity key for them.
+   */
+  botPublicKey?: string;
+  /** Encrypted-at-rest private key for this server's bot key. */
+  botPrivateKey?: string;
+  /**
+   * Pinned SSH host-key fingerprint (e.g. `SHA256:…`), recorded on the first
+   * successful connect (trust-on-first-use). Later connects verify against it
+   * and refuse on a mismatch. Cleared when the host/IP changes.
+   */
+  hostFingerprint?: string;
   /** node_exporter `instance` label, if it differs from host. */
   prometheusInstance?: string;
   tags?: string[];
@@ -213,12 +230,16 @@ export function resolveServer(ws: string, idOrName: string): Server | undefined 
   );
 }
 
-function normalize(input: ServerInput, existing?: Server): {
+interface NormalizedSecrets {
   authMethod: AuthMethod;
   password?: string;
   privateKey?: string;
   passphrase?: string;
-} {
+  botPublicKey?: string;
+  botPrivateKey?: string;
+}
+
+function normalize(input: ServerInput, existing?: Server): NormalizedSecrets {
   const authMethod = input.authMethod ?? existing?.authMethod ?? 'botkey';
 
   if (authMethod === 'password') {
@@ -244,14 +265,30 @@ function normalize(input: ServerInput, existing?: Server): {
     return { authMethod, privateKey, passphrase };
   }
 
-  // botkey — no stored secrets; the app uses its own identity key.
-  return { authMethod };
+  // botkey — the app authenticates with a per-server generated key whose PUBLIC
+  // half the user authorizes on their host. Reuse the existing keypair across
+  // edits (so an already-authorized key keeps working); generate one only when
+  // the server has none yet (new server, or an edit switching auth to botkey).
+  if (existing?.botPublicKey && existing.botPrivateKey) {
+    return {
+      authMethod,
+      botPublicKey: existing.botPublicKey,
+      botPrivateKey: existing.botPrivateKey,
+    };
+  }
+  const kp = generateKeypair(`devops-healer:${input.name.trim() || 'server'}`);
+  return {
+    authMethod,
+    botPublicKey: kp.publicKey,
+    botPrivateKey: encryptSecret(kp.privateKey),
+  };
 }
 
 export function addServer(ws: string, input: ServerInput): Server {
   const servers = load(ws).slice();
   const now = new Date().toISOString();
-  const { authMethod, password, privateKey, passphrase } = normalize(input);
+  const { authMethod, password, privateKey, passphrase, botPublicKey, botPrivateKey } =
+    normalize(input);
   const server: Server = {
     id: uniqueId(slugify(input.name), servers),
     name: input.name.trim(),
@@ -262,6 +299,8 @@ export function addServer(ws: string, input: ServerInput): Server {
     ...(password ? { password } : {}),
     ...(privateKey ? { privateKey } : {}),
     ...(passphrase ? { passphrase } : {}),
+    ...(botPublicKey ? { botPublicKey } : {}),
+    ...(botPrivateKey ? { botPrivateKey } : {}),
     ...(input.prometheusInstance
       ? { prometheusInstance: input.prometheusInstance.trim() }
       : {}),
@@ -280,11 +319,13 @@ export function updateServer(ws: string, id: string, input: ServerInput): Server
   if (idx === -1) throw new Error(`No server with id "${id}".`);
 
   const existing = servers[idx];
-  const { authMethod, password, privateKey, passphrase } = normalize(input, existing);
+  const { authMethod, password, privateKey, passphrase, botPublicKey, botPrivateKey } =
+    normalize(input, existing);
+  const newHost = input.host.trim();
   const updated: Server = {
     ...existing,
     name: input.name.trim(),
-    host: input.host.trim(),
+    host: newHost,
     port: input.port ?? existing.port,
     user: (input.user || config.SSH_DEFAULT_USER || existing.user || '').trim(),
     authMethod,
@@ -299,6 +340,13 @@ export function updateServer(ws: string, id: string, input: ServerInput): Server
   else delete updated.privateKey;
   if (passphrase) updated.passphrase = passphrase;
   else delete updated.passphrase;
+  if (botPublicKey) updated.botPublicKey = botPublicKey;
+  else delete updated.botPublicKey;
+  if (botPrivateKey) updated.botPrivateKey = botPrivateKey;
+  else delete updated.botPrivateKey;
+  // A changed host/IP invalidates the pinned host key — drop it so the next
+  // connect re-pins (trust-on-first-use) instead of hard-failing on a mismatch.
+  if (newHost !== existing.host) delete updated.hostFingerprint;
 
   servers[idx] = updated;
   persist(ws, servers);
@@ -329,4 +377,23 @@ export function getServerPrivateKey(server: Server): string | undefined {
 export function getServerPassphrase(server: Server): string | undefined {
   if (!server.passphrase) return undefined;
   return decryptSecret(server.passphrase);
+}
+
+/** Decrypt a server's per-server bot private key (botkey auth), if present. */
+export function getServerBotPrivateKey(server: Server): string | undefined {
+  if (!server.botPrivateKey) return undefined;
+  return decryptSecret(server.botPrivateKey);
+}
+
+/**
+ * Pin a server's SSH host-key fingerprint (trust-on-first-use). No-op if the
+ * server is gone or the fingerprint is already what we have. Called from the
+ * SSH callers (monitor / playbooks) after the first successful connect.
+ */
+export function setHostFingerprint(ws: string, id: string, fingerprint: string): void {
+  const servers = load(ws).slice();
+  const idx = servers.findIndex((s) => s.id === id);
+  if (idx === -1 || servers[idx].hostFingerprint === fingerprint) return;
+  servers[idx] = { ...servers[idx], hostFingerprint: fingerprint };
+  persist(ws, servers);
 }

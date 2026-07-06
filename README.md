@@ -145,9 +145,13 @@ Managed infrastructure  (the customer's Linux hosts + node_exporter)
    playbook the agent proposes only *simulates* — the app then renders a
    **Confirm & run** button, and only the click force-executes it. The agent has
    no way to bypass the gate (there is no `force` parameter in its tool schema).
-4. **Secrets encrypted at rest.** Per-server passwords and private keys are
-   encrypted with `APP_SECRET` (AES-256-GCM) via `src/registry/crypto.ts`.
-5. **Tenant isolation.** Servers, settings, and health results are scoped per
+4. **Secrets encrypted at rest.** Per-server passwords, pasted private keys, and
+   the app's per-server bot keys are encrypted with `APP_SECRET` (AES-256-GCM)
+   via `src/registry/crypto.ts`.
+5. **Host-key verification.** SSH connections pin each host's key fingerprint on
+   first use and refuse a later mismatch (trust-on-first-use), so a swapped or
+   MITM'd host is rejected rather than silently trusted.
+6. **Tenant isolation.** Servers, settings, and health results are scoped per
    workspace; data never crosses tenants.
 
 ---
@@ -250,15 +254,26 @@ the app runs in multi-workspace OAuth mode; otherwise it uses `SLACK_BOT_TOKEN`.
 
 Add a server from **App Home → Add Server** and pick how the app authenticates SSH:
 
-1. **Bot SSH key** (default, recommended) — the app has its own generated ed25519
-   keypair; the modal shows its **public key**, which you add to the server's
-   `~/.ssh/authorized_keys`. No secret leaves your servers.
+1. **Bot SSH key** (default, recommended) — the app generates a **unique ed25519
+   keypair for that server** (the private key is encrypted at rest). After you
+   add the server, click **Authorize access** on its row: the modal shows a
+   one-line command that appends the bot's public key to the host's
+   `~/.ssh/authorized_keys`. Run it on the host, then hit **Test access** to
+   confirm the bot can log in. No private key ever leaves your server, and a
+   leaked key exposes only that one host — not your whole fleet.
 2. **Private key** — paste an OpenSSH private key (+ optional passphrase); stored
    encrypted at rest.
 3. **Password** — stored encrypted at rest.
 
+Every connection also **verifies the host key** (trust-on-first-use): the
+fingerprint is pinned on the first successful connect, and a later mismatch
+aborts the connection — so a swapped or MITM'd host is refused, not silently
+trusted. Editing a server's host/IP clears its pin so the next connect re-pins.
+
 This lets anyone self-serve any server they control — no VPN or pre-deployed key
-required. The bot's identity keypair is at `IDENTITY_FILE` (generated on first run).
+required. Per-server bot keys live (encrypted) in each workspace's registry; the
+global keypair at `IDENTITY_FILE` remains only as a fallback for legacy servers
+added before per-server keys.
 
 ---
 

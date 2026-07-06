@@ -1,5 +1,5 @@
 import { config } from '../config.js';
-import { resolveServer } from '../registry/store.js';
+import { resolveServer, setHostFingerprint } from '../registry/store.js';
 import { runCommand, type CommandResult } from './ssh.js';
 
 /**
@@ -267,5 +267,7 @@ export async function runPlaybook(
   }
 
   const result = await runCommand(srv, command);
+  // Pin the host key on first successful observation (trust-on-first-use).
+  if (result.hostFingerprint) setHostFingerprint(ws, srv.id, result.hostFingerprint);
   return { server: srv.name, playbook: id, command, executed: true, result };
 }

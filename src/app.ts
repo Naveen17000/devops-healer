@@ -11,10 +11,12 @@ import {
   REMOVE_MODAL_CALLBACK,
   SETTINGS_MODAL_CALLBACK,
   CHECK_MODAL_CALLBACK,
+  AUTHORIZE_TEST_ACTION,
   buildServerModal,
   buildRemoveModal,
   buildSettingsModal,
   buildCheckModal,
+  buildAuthorizeModal,
   parseServerModal,
   parseSettingsModal,
   parseCheckModal,
@@ -370,6 +372,37 @@ app.action(HOME_ACTIONS.check, async ({ ack, body, context }) => {
   if (server) await checkNow(ws, server); // onUpdate() re-publishes the home view
 });
 
+// Open the "Authorize access" modal for a botkey server (one-liner + Test access).
+app.action(HOME_ACTIONS.authorize, async ({ ack, body, client, context }) => {
+  await ack();
+  const id = (body as { actions: { value: string }[] }).actions[0].value;
+  const server = getServer(wsFromContext(context), id);
+  if (!server) return;
+  await client.views.open({
+    trigger_id: (body as { trigger_id: string }).trigger_id,
+    view: buildAuthorizeModal(server),
+  });
+});
+
+// "Test access" inside the authorize modal: connect now and report the result
+// in place (views.update). This also pins the host key on first success.
+app.action(AUTHORIZE_TEST_ACTION, async ({ ack, body, client, context }) => {
+  await ack();
+  const b = body as { actions: { value: string }[]; view?: { id: string } };
+  if (!b.view) return;
+  const ws = wsFromContext(context);
+  const server = getServer(ws, b.actions[0].value);
+  if (!server) return;
+  const r = await checkNow(ws, server);
+  const result = r.reachable
+    ? { ok: true, message: `Success — the bot logged in (${r.latencyMs}ms).` }
+    : {
+        ok: false,
+        message: `Couldn't log in: ${r.error ?? 'unknown error'}. Make sure you ran the command on ${server.host} as \`${server.user || 'the SSH user'}\`, then test again.`,
+      };
+  await client.views.update({ view_id: b.view.id, view: buildAuthorizeModal(server, result) });
+});
+
 // Per-row "⋮" overflow menu: Edit → edit modal, Remove → confirm modal.
 app.action(HOME_ACTIONS.menu, async ({ ack, body, client, context }) => {
   await ack();
@@ -463,7 +496,7 @@ app.view(SETTINGS_MODAL_CALLBACK, async ({ ack, body, view, client, context }) =
 
 // --- Shortcuts ---------------------------------------------------------------
 
-// Message shortcut: "Diagnose with DevOps Healer" — investigate the host/service
+// Message shortcut: "Diagnose with Healer" — investigate the host/service
 // referenced in a message and DM the diagnosis back to the invoker.
 app.shortcut('diagnose_message', async ({ ack, shortcut, client, context }) => {
   await ack();

@@ -44,6 +44,20 @@ export function getAppPrivateKey(): string {
   return load().privateKey;
 }
 
+/**
+ * Generate a fresh, standalone ed25519 keypair — used for per-server bot keys so
+ * each managed server has its own credential (least privilege / small blast
+ * radius) rather than sharing the one global identity above. The caller stores
+ * the public key (to show the user) and the private key (encrypted at rest).
+ */
+export function generateKeypair(comment = 'devops-healer'): {
+  privateKey: string;
+  publicKey: string;
+} {
+  const kp = utils.generateKeyPairSync('ed25519', { comment });
+  return { privateKey: kp.private, publicKey: kp.public.trim() };
+}
+
 /** Force generation at boot so the keypair exists before any SSH attempt / MCP child. */
 export function ensureIdentity(): void {
   load();

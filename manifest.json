@@ -33,7 +33,7 @@
     ],
     "shortcuts": [
       {
-        "name": "Diagnose with DevOps Healer",
+        "name": "Diagnose with Healer",
         "type": "message",
         "callback_id": "diagnose_message",
         "description": "Investigate the host or service referenced in this message"
