@@ -1,24 +1,28 @@
 import {
+  existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { config } from '../config.js';
 import { decryptSecret, encryptSecret } from './crypto.js';
+import { safeWorkspaceKey } from './workspace.js';
 
 /**
- * The persistent registry of managed servers, backed by a single JSON file
- * (`SERVERS_FILE`). This is the source of truth the App Home dashboard, the SSH
- * health monitor, and the MCP tools all read from.
+ * The persistent registry of managed servers. Each workspace has its own JSON
+ * file (`SERVERS_DIR/<key>.json`), so servers registered in one Slack workspace
+ * are never visible to another — the registry is the isolation boundary the App
+ * Home dashboard, the SSH health monitor, and the MCP tools all read from.
  *
- * The app runs as more than one process (the Bolt app plus the stdio MCP server
- * it spawns), so reads are cached by file mtime: we only re-parse when the file
- * actually changed on disk, which keeps cross-process edits visible without a
- * disk read on every call. Writes are atomic (temp file + rename) so a crash
- * mid-write can never truncate the registry.
+ * The app runs as more than one process (the Bolt app plus the per-workspace
+ * stdio MCP servers it spawns), so reads are cached by file mtime: we only
+ * re-parse when the file actually changed on disk, which keeps cross-process
+ * edits visible without a disk read on every call. Writes are atomic (temp file
+ * + rename) so a crash mid-write can never truncate a registry.
  */
 
 export type AuthMethod = 'key' | 'password';
@@ -52,50 +56,88 @@ export interface ServerInput {
   tags?: string[];
 }
 
-const filePath = resolve(config.SERVERS_FILE);
+const dir = resolve(config.SERVERS_DIR);
 
-let cache: Server[] = [];
-let cacheMtimeMs = -1;
-let loaded = false;
+interface CacheEntry {
+  servers: Server[];
+  mtimeMs: number;
+}
+const cache = new Map<string, CacheEntry>();
 
-function load(): Server[] {
+function fileFor(ws: string): string {
+  return join(dir, `${safeWorkspaceKey(ws)}.json`);
+}
+
+/**
+ * One-time migration of the pre-isolation global registry into a workspace.
+ * Runs at most once (guarded by the target file not yet existing), and only when
+ * LEGACY_SERVERS_WORKSPACE names the workspace that should inherit it.
+ */
+let migrationChecked = false;
+function migrateLegacyOnce(): void {
+  if (migrationChecked) return;
+  migrationChecked = true;
+  const target = config.LEGACY_SERVERS_WORKSPACE;
+  if (!target) return;
+  const legacyPath = resolve(config.SERVERS_FILE);
+  const targetPath = fileFor(target);
+  if (!existsSync(legacyPath) || existsSync(targetPath)) return;
+  try {
+    const raw = readFileSync(legacyPath, 'utf8').trim();
+    const parsed = raw ? (JSON.parse(raw) as Server[]) : [];
+    if (!Array.isArray(parsed)) return;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(targetPath, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
+    renameSync(legacyPath, `${legacyPath}.migrated`);
+    console.error(
+      `[registry] migrated ${parsed.length} server(s) from ${legacyPath} into workspace "${target}".`,
+    );
+  } catch (e) {
+    console.error('[registry] legacy migration failed:', (e as Error).message);
+  }
+}
+
+function load(ws: string): Server[] {
+  migrateLegacyOnce();
+  const filePath = fileFor(ws);
   let mtimeMs: number;
   try {
     mtimeMs = statSync(filePath).mtimeMs;
   } catch {
-    // No file yet — treat as an empty registry.
-    cache = [];
-    cacheMtimeMs = -1;
-    loaded = true;
-    return cache;
+    // No file yet for this workspace — treat as an empty registry.
+    cache.set(ws, { servers: [], mtimeMs: -1 });
+    return [];
   }
 
-  if (loaded && mtimeMs === cacheMtimeMs) return cache;
+  const cached = cache.get(ws);
+  if (cached && cached.mtimeMs === mtimeMs) return cached.servers;
 
+  let servers: Server[] = [];
   try {
     const raw = readFileSync(filePath, 'utf8').trim();
     const parsed = raw ? (JSON.parse(raw) as Server[]) : [];
-    cache = Array.isArray(parsed) ? parsed : [];
+    servers = Array.isArray(parsed) ? parsed : [];
   } catch (e) {
     console.error(`[registry] failed to read ${filePath}:`, (e as Error).message);
-    cache = [];
+    servers = [];
   }
-  cacheMtimeMs = mtimeMs;
-  loaded = true;
-  return cache;
+  cache.set(ws, { servers, mtimeMs });
+  return servers;
 }
 
-function persist(servers: Server[]): void {
-  mkdirSync(dirname(filePath), { recursive: true });
+function persist(ws: string, servers: Server[]): void {
+  mkdirSync(dir, { recursive: true });
+  const filePath = fileFor(ws);
   const tmp = `${filePath}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(servers, null, 2) + '\n', 'utf8');
   renameSync(tmp, filePath); // atomic on POSIX
-  cache = servers;
+  let mtimeMs = -1;
   try {
-    cacheMtimeMs = statSync(filePath).mtimeMs;
+    mtimeMs = statSync(filePath).mtimeMs;
   } catch {
-    cacheMtimeMs = -1;
+    /* keep -1 */
   }
+  cache.set(ws, { servers, mtimeMs });
 }
 
 function slugify(name: string): string {
@@ -117,17 +159,29 @@ function uniqueId(base: string, existing: Server[]): string {
   }
 }
 
-export function listServers(): Server[] {
-  return load().slice();
+/** Every workspace that currently has a registry file on disk. */
+export function listWorkspaces(): string[] {
+  migrateLegacyOnce();
+  try {
+    return readdirSync(dir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => f.slice(0, -'.json'.length));
+  } catch {
+    return [];
+  }
 }
 
-export function getServer(id: string): Server | undefined {
-  return load().find((s) => s.id === id);
+export function listServers(ws: string): Server[] {
+  return load(ws).slice();
+}
+
+export function getServer(ws: string, id: string): Server | undefined {
+  return load(ws).find((s) => s.id === id);
 }
 
 /** Resolve by id first, then by case-insensitive name — handy for `/devops status <name>`. */
-export function resolveServer(idOrName: string): Server | undefined {
-  const servers = load();
+export function resolveServer(ws: string, idOrName: string): Server | undefined {
+  const servers = load(ws);
   const lower = idOrName.toLowerCase();
   return (
     servers.find((s) => s.id === idOrName) ??
@@ -152,8 +206,8 @@ function normalize(input: ServerInput, existing?: Server): {
   return { authMethod, password };
 }
 
-export function addServer(input: ServerInput): Server {
-  const servers = load().slice();
+export function addServer(ws: string, input: ServerInput): Server {
+  const servers = load(ws).slice();
   const now = new Date().toISOString();
   const { authMethod, password } = normalize(input);
   const server: Server = {
@@ -172,12 +226,12 @@ export function addServer(input: ServerInput): Server {
     updatedAt: now,
   };
   servers.push(server);
-  persist(servers);
+  persist(ws, servers);
   return server;
 }
 
-export function updateServer(id: string, input: ServerInput): Server {
-  const servers = load().slice();
+export function updateServer(ws: string, id: string, input: ServerInput): Server {
+  const servers = load(ws).slice();
   const idx = servers.findIndex((s) => s.id === id);
   if (idx === -1) throw new Error(`No server with id "${id}".`);
 
@@ -199,15 +253,15 @@ export function updateServer(id: string, input: ServerInput): Server {
   else delete updated.password;
 
   servers[idx] = updated;
-  persist(servers);
+  persist(ws, servers);
   return updated;
 }
 
-export function removeServer(id: string): boolean {
-  const servers = load();
+export function removeServer(ws: string, id: string): boolean {
+  const servers = load(ws);
   const next = servers.filter((s) => s.id !== id);
   if (next.length === servers.length) return false;
-  persist(next);
+  persist(ws, next);
   return true;
 }
 

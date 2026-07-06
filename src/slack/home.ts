@@ -1,5 +1,6 @@
 import type { WebClient } from '@slack/web-api';
 import type { KnownBlock, HomeView, ModalView } from '@slack/types';
+import { config } from '../config.js';
 import { listServers, type Server, type ServerInput } from '../registry/store.js';
 import { getResult } from '../health/monitor.js';
 import type { SshCheckResult } from '../health/ssh.js';
@@ -15,11 +16,21 @@ export const HOME_ACTIONS = {
   add: 'server_add',
   refresh: 'server_refresh_all',
   check: 'server_check',
-  edit: 'server_edit',
-  remove: 'server_remove',
+  // Per-row "⋮" overflow menu; its selected value encodes `edit:<id>` / `remove:<id>`.
+  menu: 'server_menu',
 } as const;
 
 export const SERVER_MODAL_CALLBACK = 'server_modal';
+export const REMOVE_MODAL_CALLBACK = 'server_remove_confirm';
+
+/** Encode/decode the overflow menu option value (`action:serverId`). */
+export function menuValue(action: 'edit' | 'remove', id: string): string {
+  return `${action}:${id}`;
+}
+export function parseMenuValue(value: string): { action: string; id: string } {
+  const i = value.indexOf(':');
+  return { action: value.slice(0, i), id: value.slice(i + 1) };
+}
 
 // Block ids for the modal inputs, so view_submission can read them back.
 const F = {
@@ -55,40 +66,49 @@ function fmtAgo(iso: string): string {
   return `${Math.floor(h / 24)}d ago`;
 }
 
-function statusEmoji(r: SshCheckResult | undefined): string {
-  if (!r) return '⚪'; // not checked yet this session
-  return r.reachable ? '🟢' : '🔴';
+/** One-word status, no color/emoji — the bold word carries the weight. */
+function statusWord(r: SshCheckResult | undefined): string {
+  if (!r) return 'Not checked';
+  return r.reachable ? 'Reachable' : 'Unreachable';
 }
 
-function serverStatusLine(r: SshCheckResult | undefined): string {
-  if (!r) return '⚪ _not checked yet_';
+/** The secondary detail line under the status (uptime/load/latency, or the error). */
+function statusDetail(r: SshCheckResult | undefined): string {
+  if (!r) return '_No health data yet — press Check now._';
   if (!r.reachable) {
-    return `🔴 *SSH unreachable* · ${r.error ?? 'unknown error'} · checked ${fmtAgo(
-      r.checkedAt,
-    )}`;
+    return `${r.error ?? 'unknown error'} · checked ${fmtAgo(r.checkedAt)}`;
   }
   const load = r.load1 === null ? '' : ` · load ${r.load1}`;
-  return `🟢 *SSH reachable* · up ${fmtUptime(r.uptimeSeconds)}${load} · ${
-    r.latencyMs
-  }ms · checked ${fmtAgo(r.checkedAt)}`;
+  return `up ${fmtUptime(r.uptimeSeconds)}${load} · ${r.latencyMs}ms · checked ${fmtAgo(
+    r.checkedAt,
+  )}`;
+}
+
+/** Sort weight so problems surface first: unreachable → unchecked → reachable. */
+function statusRank(r: SshCheckResult | undefined): number {
+  if (!r) return 1;
+  return r.reachable ? 2 : 0;
 }
 
 // --- home view ---------------------------------------------------------------
 
-function serverBlocks(server: Server): KnownBlock[] {
-  const r = getResult(server.id);
+function serverBlocks(ws: string, server: Server): KnownBlock[] {
+  const r = getResult(ws, server.id);
   const auth = server.authMethod === 'password' ? 'password' : 'key';
-  const tags = server.tags?.length ? `  ·  🏷️ ${server.tags.join(', ')}` : '';
+  const meta = [`\`${server.host}:${server.port}\``, server.user || 'no user', auth];
+  if (server.tags?.length) meta.push(server.tags.join(', '));
+
   return [
     {
       type: 'section',
       text: {
         type: 'mrkdwn',
-        text:
-          `*${server.name}*  \`${server.host}:${server.port}\`  _${
-            server.user || 'no-user'
-          }_ (${auth})${tags}\n${serverStatusLine(r)}`,
+        text: `*${server.name}*   —   *${statusWord(r)}*\n${statusDetail(r)}`,
       },
+    },
+    {
+      type: 'context',
+      elements: [{ type: 'mrkdwn', text: meta.join('  ·  ') }],
     },
     {
       type: 'actions',
@@ -100,23 +120,12 @@ function serverBlocks(server: Server): KnownBlock[] {
           value: server.id,
         },
         {
-          type: 'button',
-          text: { type: 'plain_text', text: 'Edit' },
-          action_id: HOME_ACTIONS.edit,
-          value: server.id,
-        },
-        {
-          type: 'button',
-          style: 'danger',
-          text: { type: 'plain_text', text: 'Remove' },
-          action_id: HOME_ACTIONS.remove,
-          value: server.id,
-          confirm: {
-            title: { type: 'plain_text', text: 'Remove server' },
-            text: { type: 'mrkdwn', text: `Remove *${server.name}* from the registry?` },
-            confirm: { type: 'plain_text', text: 'Remove' },
-            deny: { type: 'plain_text', text: 'Cancel' },
-          },
+          type: 'overflow',
+          action_id: HOME_ACTIONS.menu,
+          options: [
+            { text: { type: 'plain_text', text: 'Edit' }, value: menuValue('edit', server.id) },
+            { text: { type: 'plain_text', text: 'Remove' }, value: menuValue('remove', server.id) },
+          ],
         },
       ],
     },
@@ -124,9 +133,16 @@ function serverBlocks(server: Server): KnownBlock[] {
   ];
 }
 
-export function buildHomeView(): HomeView {
-  const servers = listServers();
-  const results = servers.map((s) => getResult(s.id));
+export function buildHomeView(ws: string): HomeView {
+  // Sort problems to the top: unreachable → unchecked → reachable, then by name.
+  const servers = listServers(ws)
+    .slice()
+    .sort((a, b) => {
+      const d = statusRank(getResult(ws, a.id)) - statusRank(getResult(ws, b.id));
+      return d !== 0 ? d : a.name.localeCompare(b.name);
+    });
+
+  const results = servers.map((s) => getResult(ws, s.id));
   const up = results.filter((r) => r?.reachable).length;
   const down = results.filter((r) => r && !r.reachable).length;
   const unknown = servers.length - up - down;
@@ -134,13 +150,29 @@ export function buildHomeView(): HomeView {
   const summary =
     servers.length === 0
       ? 'No servers configured yet. Add one to start monitoring SSH connectivity.'
-      : `🟢 ${up} up   🔴 ${down} down   ⚪ ${unknown} unchecked   ·   ${servers.length} total`;
+      : [
+          `${servers.length} server${servers.length === 1 ? '' : 's'}`,
+          `${up} reachable`,
+          `${down} unreachable`,
+          ...(unknown ? [`${unknown} unchecked`] : []),
+        ].join('  ·  ');
+
+  // Branded header: logo as a section accessory when a public asset URL exists
+  // (Block Kit image elements need a public URL); plain text header otherwise.
+  const headerBlock: KnownBlock = config.APP_BASE_URL
+    ? {
+        type: 'section',
+        text: { type: 'mrkdwn', text: '*DevOps Healer*  ·  Servers' },
+        accessory: {
+          type: 'image',
+          image_url: `${config.APP_BASE_URL}/icon.png`,
+          alt_text: 'DevOps Healer',
+        },
+      }
+    : { type: 'header', text: { type: 'plain_text', text: 'DevOps Healer · Servers' } };
 
   const blocks: KnownBlock[] = [
-    {
-      type: 'header',
-      text: { type: 'plain_text', text: '🩺 DevOps Healer — Servers' },
-    },
+    headerBlock,
     { type: 'context', elements: [{ type: 'mrkdwn', text: summary }] },
     {
       type: 'actions',
@@ -148,27 +180,31 @@ export function buildHomeView(): HomeView {
         {
           type: 'button',
           style: 'primary',
-          text: { type: 'plain_text', text: '➕ Add Server' },
+          text: { type: 'plain_text', text: 'Add Server' },
           action_id: HOME_ACTIONS.add,
         },
         {
           type: 'button',
-          text: { type: 'plain_text', text: '🔄 Refresh all' },
+          text: { type: 'plain_text', text: 'Refresh all' },
           action_id: HOME_ACTIONS.refresh,
         },
       ],
     },
     { type: 'divider' },
-    ...servers.flatMap(serverBlocks),
+    ...servers.flatMap((s) => serverBlocks(ws, s)),
   ];
 
   return { type: 'home', blocks };
 }
 
-/** Publish the home view for one user. Errors are logged, never thrown. */
-export async function publishHome(client: WebClient, userId: string): Promise<void> {
+/** Publish the home view for one user, scoped to their workspace. Errors are logged, never thrown. */
+export async function publishHome(
+  client: WebClient,
+  userId: string,
+  ws: string,
+): Promise<void> {
   try {
-    await client.views.publish({ user_id: userId, view: buildHomeView() });
+    await client.views.publish({ user_id: userId, view: buildHomeView(ws) });
   } catch (e) {
     console.error(`[home] publish failed for ${userId}:`, (e as Error).message);
   }
@@ -198,6 +234,30 @@ function textInput(opts: {
         ? { placeholder: { type: 'plain_text', text: opts.placeholder } }
         : {}),
     },
+  };
+}
+
+/**
+ * Confirmation modal for removing a server. The row's "⋮ → Remove" opens this
+ * (an overflow menu can't carry a per-option confirm dialog, so we confirm here).
+ */
+export function buildRemoveModal(server: Server): ModalView {
+  return {
+    type: 'modal',
+    callback_id: REMOVE_MODAL_CALLBACK,
+    private_metadata: server.id,
+    title: { type: 'plain_text', text: 'Remove server' },
+    submit: { type: 'plain_text', text: 'Remove' },
+    close: { type: 'plain_text', text: 'Cancel' },
+    blocks: [
+      {
+        type: 'section',
+        text: {
+          type: 'mrkdwn',
+          text: `Remove *${server.name}* (\`${server.host}:${server.port}\`) from this workspace's registry?\n\nThis stops monitoring it and deletes its stored credentials. It can't be undone.`,
+        },
+      },
+    ],
   };
 }
 

@@ -1,0 +1,16 @@
+node_modules
+dist
+.git
+.gitignore
+.env
+.env.local
+data
+*.log
+.DS_Store
+.slack
+npm-debug.log*
+Dockerfile
+.dockerignore
+docker-compose.yml
+docs
+*.md

@@ -1,0 +1,341 @@
+<title>DevOps Healer — System Architecture</title>
+<style>
+  :root {
+    /* blue-biased neutrals — chosen, not defaulted */
+    --ground: #eaeff7;
+    --panel: #ffffff;
+    --panel-2: #f4f7fc;
+    --ink: #0c1526;
+    --muted: #55637d;
+    --line: #d5deee;
+    --blue: #0b57cf;
+    --blue-deep: #063f9e;
+    --green: #12a05e;
+    --green-bright: #17b56a;
+    --amber: #b9781a;
+    --amber-bg: #fbf3e2;
+    --crit: #cc3b3b;
+    --grad: linear-gradient(100deg, var(--blue), var(--green));
+    --shadow: 0 1px 2px rgba(12, 21, 38, .06), 0 8px 24px rgba(12, 21, 38, .06);
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ground: #070d1a; --panel: #0f1a30; --panel-2: #0b1425;
+      --ink: #e9eff8; --muted: #94a6c6; --line: #1e2c49;
+      --blue: #5a97ff; --blue-deep: #3a78ec; --green: #31c98a; --green-bright: #40d897;
+      --amber: #e2a641; --amber-bg: #241a0c; --crit: #e46767;
+      --shadow: 0 1px 2px rgba(0,0,0,.4), 0 10px 30px rgba(0,0,0,.35);
+    }
+  }
+  :root[data-theme="light"] {
+    --ground: #eaeff7; --panel: #ffffff; --panel-2: #f4f7fc;
+    --ink: #0c1526; --muted: #55637d; --line: #d5deee;
+    --blue: #0b57cf; --blue-deep: #063f9e; --green: #12a05e; --green-bright: #17b56a;
+    --amber: #b9781a; --amber-bg: #fbf3e2; --crit: #cc3b3b;
+    --shadow: 0 1px 2px rgba(12,21,38,.06), 0 8px 24px rgba(12,21,38,.06);
+  }
+  :root[data-theme="dark"] {
+    --ground: #070d1a; --panel: #0f1a30; --panel-2: #0b1425;
+    --ink: #e9eff8; --muted: #94a6c6; --line: #1e2c49;
+    --blue: #5a97ff; --blue-deep: #3a78ec; --green: #31c98a; --green-bright: #40d897;
+    --amber: #e2a641; --amber-bg: #241a0c; --crit: #e46767;
+    --shadow: 0 1px 2px rgba(0,0,0,.4), 0 10px 30px rgba(0,0,0,.35);
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--ground); color: var(--ink);
+    font-family: var(--sans); line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    /* faint blueprint grid */
+    background-image:
+      linear-gradient(color-mix(in srgb, var(--line) 55%, transparent) 1px, transparent 1px),
+      linear-gradient(90deg, color-mix(in srgb, var(--line) 55%, transparent) 1px, transparent 1px);
+    background-size: 46px 46px, 46px 46px;
+    background-position: center top;
+  }
+  .page { max-width: 1080px; margin: 0 auto; padding: clamp(1.25rem, 4vw, 3rem); }
+
+  /* ---------- masthead ---------- */
+  .masthead { margin-bottom: 2.25rem; }
+  .brand { display: flex; align-items: center; gap: .7rem; margin-bottom: 1.4rem; }
+  .emblem { width: 44px; height: 44px; border-radius: 12px; background: var(--panel);
+            border: 1px solid var(--line); display: grid; place-items: center; box-shadow: var(--shadow); flex: none; }
+  .wordmark { font-weight: 800; letter-spacing: -.01em; font-size: 1.02rem; }
+  .wordmark b { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .wordmark span { color: var(--muted); font-weight: 600; }
+
+  h1 { font-size: clamp(1.9rem, 4.4vw, 2.7rem); font-weight: 800; letter-spacing: -.025em;
+       margin: 0 0 .6rem; text-wrap: balance; line-height: 1.08; }
+  .thesis { font-size: clamp(1rem, 1.6vw, 1.12rem); color: var(--muted); max-width: 62ch; margin: 0 0 1.4rem; }
+  .thesis strong { color: var(--ink); font-weight: 650; }
+
+  .badges { display: flex; flex-wrap: wrap; gap: .5rem; }
+  .badge { display: inline-flex; align-items: center; gap: .5rem; padding: .42rem .75rem;
+           border: 1px solid var(--line); border-radius: 999px; background: var(--panel);
+           font-family: var(--mono); font-size: .74rem; letter-spacing: .02em; box-shadow: var(--shadow); }
+  .badge .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--blue); flex: none; }
+  .badge:nth-child(2) .dot { background: var(--green); }
+  .badge:nth-child(3) .dot { background: var(--blue-deep); }
+  .badge b { font-weight: 700; }
+  .badge em { color: var(--muted); font-style: normal; }
+
+  /* ---------- flow ---------- */
+  .flow { display: flex; flex-direction: column; }
+
+  .layer { position: relative; background: var(--panel); border: 1px solid var(--line);
+           border-radius: 14px; padding: 1.05rem 1.2rem 1.15rem; box-shadow: var(--shadow);
+           overflow: hidden; }
+  .layer::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 4px;
+                   background: var(--accent, var(--blue)); }
+  .layer[data-accent="blue"] { --accent: var(--blue); }
+  .layer[data-accent="deep"] { --accent: var(--blue-deep); }
+  .layer[data-accent="grad"]::before { background: var(--grad); }
+  .layer[data-accent="green"] { --accent: var(--green); }
+  .layer[data-accent="slate"] { --accent: var(--muted); }
+
+  .layer-head { display: flex; align-items: baseline; gap: .75rem; flex-wrap: wrap; margin-bottom: .7rem; }
+  .eyebrow { font-family: var(--mono); font-size: .7rem; text-transform: uppercase;
+             letter-spacing: .16em; color: var(--accent, var(--blue)); font-weight: 600; }
+  .layer h2 { font-size: 1.14rem; font-weight: 700; margin: 0; letter-spacing: -.01em; }
+  .layer .role { color: var(--muted); font-size: .82rem; margin-left: auto; }
+
+  .nodes { display: flex; flex-wrap: wrap; gap: .5rem; }
+  .chip { font-family: var(--mono); font-size: .79rem; padding: .34rem .6rem; border-radius: 8px;
+          background: var(--panel-2); border: 1px solid var(--line); white-space: nowrap; }
+  .chip.tool { color: var(--green); border-color: color-mix(in srgb, var(--green) 32%, var(--line)); }
+  .note { color: var(--muted); font-size: .84rem; margin: .8rem 0 0; max-width: 74ch; }
+  .note code { font-family: var(--mono); font-size: .82em; color: var(--ink);
+               background: var(--panel-2); padding: .05em .35em; border-radius: 5px; border: 1px solid var(--line); }
+
+  /* ---------- connectors ---------- */
+  .connector { display: flex; flex-direction: column; align-items: center; gap: .35rem; padding: .5rem 0; }
+  .connector .seg { width: 2px; height: 15px; border-radius: 2px;
+    background: repeating-linear-gradient(var(--blue) 0 5px, transparent 5px 10px);
+    background-size: 2px 10px; animation: flow 900ms linear infinite; }
+  .connector .conn-label { font-family: var(--mono); font-size: .7rem; color: var(--muted);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: .28rem .7rem; box-shadow: var(--shadow); }
+  .connector .chev { width: 9px; height: 9px; border-right: 2px solid var(--muted);
+    border-bottom: 2px solid var(--muted); transform: rotate(45deg); margin-top: -2px; }
+  @keyframes flow { to { background-position-y: 10px; } }
+  @media (prefers-reduced-motion: reduce) { .connector .seg { animation: none; } }
+
+  /* ---------- tenant isolation wrapper ---------- */
+  .tenant { position: relative; border: 1.5px dashed color-mix(in srgb, var(--blue) 55%, var(--line));
+    border-radius: 16px; padding: 1.5rem .7rem .7rem; margin: .5rem 0;
+    background: color-mix(in srgb, var(--blue) 5%, transparent); }
+  .tenant > .flow { gap: 0; }
+  .tenant > .flow .connector { padding: .45rem 0; }
+  .tenant .tag { position: absolute; top: -.72rem; left: 1rem; display: inline-flex; align-items: center; gap: .5rem;
+    font-family: var(--mono); font-size: .7rem; letter-spacing: .04em; font-weight: 600;
+    color: var(--blue); background: var(--panel); border: 1.5px solid color-mix(in srgb, var(--blue) 55%, var(--line));
+    padding: .28rem .7rem; border-radius: 999px; }
+  .tenant .tag .x { color: var(--muted); }
+
+  /* ---------- safety gate ---------- */
+  .gate { display: flex; align-items: center; gap: .85rem; margin: .5rem 0;
+    background: var(--amber-bg); border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--line));
+    border-radius: 12px; padding: .85rem 1.1rem; }
+  .gate .ico { width: 30px; height: 30px; flex: none; border-radius: 8px; display: grid; place-items: center;
+    background: color-mix(in srgb, var(--amber) 20%, transparent); color: var(--amber); font-weight: 800; }
+  .gate .t { font-weight: 700; font-size: .92rem; }
+  .gate .d { color: var(--muted); font-size: .82rem; }
+  .gate .d code { font-family: var(--mono); font-size: .82em; }
+
+  /* ---------- legend ---------- */
+  .legend { margin-top: 2.25rem; padding-top: 1.4rem; border-top: 1px solid var(--line);
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1.1rem 1.6rem; }
+  .legend h3 { font-family: var(--mono); font-size: .7rem; text-transform: uppercase; letter-spacing: .16em;
+    color: var(--muted); margin: 0 0 .6rem; font-weight: 600; }
+  .legend li { list-style: none; display: flex; align-items: center; gap: .55rem; font-size: .84rem; margin-bottom: .4rem; }
+  .legend ul { margin: 0; padding: 0; }
+  .swatch { width: 13px; height: 13px; border-radius: 4px; flex: none; }
+  .foot { margin-top: 1.6rem; color: var(--muted); font-size: .78rem; font-family: var(--mono); }
+
+  .reveal { opacity: 0; transform: translateY(10px); animation: rise .5s ease forwards; }
+  @keyframes rise { to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { .reveal { opacity: 1; transform: none; animation: none; } }
+</style>
+
+<main class="page">
+  <header class="masthead">
+    <div class="brand">
+      <div class="emblem" aria-hidden="true">
+        <svg width="30" height="30" viewBox="0 0 64 64" fill="none">
+          <defs>
+            <linearGradient id="bg" x1="6" y1="20" x2="58" y2="44" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#0b57cf"/><stop offset="1" stop-color="#17b56a"/>
+            </linearGradient>
+          </defs>
+          <path d="M32 32 C40 18 58 18 58 32 C58 46 40 46 32 32 C24 18 6 18 6 32 C6 46 24 46 32 32 Z"
+                stroke="url(#bg)" stroke-width="4.5" stroke-linecap="round" fill="none"/>
+          <path d="M32 40 v10 M27 45 h10" stroke="#17b56a" stroke-width="4.5" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div class="wordmark"><b>DevOps Healer</b> &nbsp;<span>for Slack</span></div>
+    </div>
+
+    <h1>An AI SRE that lives in Slack — and never touches prod without a human.</h1>
+    <p class="thesis">
+      Organizations install DevOps Healer once. It watches every server's health, raises incidents in the
+      right channel, and executes fixes <strong>only through an allow-listed playbook and an explicit Slack
+      confirmation</strong>. Built on all three eligible Slack technologies, with per-workspace data isolation
+      for real multi-tenant use.
+    </p>
+    <div class="badges">
+      <span class="badge"><span class="dot"></span><b>MCP&nbsp;server</b>&nbsp;<em>tools over stdio</em></span>
+      <span class="badge"><span class="dot"></span><b>Real-time&nbsp;Search</b>&nbsp;<em>workspace context</em></span>
+      <span class="badge"><span class="dot"></span><b>Slack&nbsp;AI</b>&nbsp;<em>Assistant panel</em></span>
+    </div>
+  </header>
+
+  <section class="flow">
+
+    <article class="layer reveal" data-accent="blue" style="animation-delay:.02s">
+      <div class="layer-head">
+        <span class="eyebrow">01 · Surfaces</span>
+        <h2>Slack workspace</h2>
+        <span class="role">where the team already works</span>
+      </div>
+      <div class="nodes">
+        <span class="chip">Assistant panel</span>
+        <span class="chip">App Home dashboard</span>
+        <span class="chip">/devops</span>
+        <span class="chip">@mention &amp; DM</span>
+        <span class="chip">Incident alerts</span>
+      </div>
+      <p class="note">Answers render as native <strong>markdown blocks</strong>; the Assistant surface gives suggested
+        prompts and a live “thinking” status — the same first-class AI experience as other flagship Slack apps.</p>
+    </article>
+
+    <div class="connector"><span class="seg"></span><span class="conn-label">events · Socket Mode (no inbound ports)</span><span class="seg"></span><span class="chev"></span></div>
+
+    <article class="layer reveal" data-accent="deep" style="animation-delay:.08s">
+      <div class="layer-head">
+        <span class="eyebrow">02 · Orchestration</span>
+        <h2>DevOps Healer app (Bolt)</h2>
+        <span class="role">multi-tenant front door</span>
+      </div>
+      <div class="nodes">
+        <span class="chip">Socket Mode</span>
+        <span class="chip">Multi-workspace OAuth</span>
+        <span class="chip">Per-team router</span>
+        <span class="chip">Installation store</span>
+      </div>
+      <p class="note">Every event is resolved to its workspace token and a stable key
+        (<code>team-&lt;id&gt;</code> / <code>enterprise-&lt;id&gt;</code>) that scopes everything downstream.</p>
+    </article>
+
+    <div class="connector"><span class="seg"></span><span class="conn-label">per-workspace request · teamId</span><span class="seg"></span><span class="chev"></span></div>
+
+    <article class="layer reveal" data-accent="grad" style="animation-delay:.14s">
+      <div class="layer-head">
+        <span class="eyebrow">03 · Reasoning</span>
+        <h2>Agent core — Gemini via Vercel AI SDK</h2>
+        <span class="role">plans, then acts</span>
+      </div>
+      <div class="nodes">
+        <span class="chip">Chained tool calls</span>
+        <span class="chip">Real-time Search context</span>
+        <span class="chip">Confirmation policy</span>
+      </div>
+      <p class="note">The model reads live metrics and recent workspace context before answering, and proposes —
+        never silently runs — any state-changing action.</p>
+    </article>
+
+    <div class="connector"><span class="seg"></span><span class="conn-label">MCP tool calls · stdio</span><span class="seg"></span><span class="chev"></span></div>
+
+    <div class="tenant">
+      <span class="tag">Per-workspace isolation <span class="x">×N workspaces · WORKSPACE_ID</span></span>
+      <div class="flow">
+        <article class="layer reveal" data-accent="green" style="animation-delay:.2s">
+          <div class="layer-head">
+            <span class="eyebrow">04 · Capabilities (MCP)</span>
+            <h2>MCP server — one child per workspace</h2>
+            <span class="role">the open tool protocol</span>
+          </div>
+          <div class="nodes">
+            <span class="chip tool">query_prometheus</span>
+            <span class="chip tool">server_status</span>
+            <span class="chip tool">list_servers</span>
+            <span class="chip tool">list_playbooks</span>
+            <span class="chip tool">run_playbook</span>
+          </div>
+          <p class="note">Each child is spawned with its own <code>WORKSPACE_ID</code>, so a tool call can only ever
+            resolve servers in its own workspace — the model cannot cross tenants.</p>
+        </article>
+
+        <div class="connector"><span class="seg"></span><span class="conn-label">read telemetry · resolve servers</span><span class="seg"></span><span class="chev"></span></div>
+
+        <article class="layer reveal" data-accent="green" style="animation-delay:.26s">
+          <div class="layer-head">
+            <span class="eyebrow">05 · Data &amp; safety</span>
+            <h2>Registry · metrics · allow-list</h2>
+            <span class="role">scoped &amp; validated</span>
+          </div>
+          <div class="nodes">
+            <span class="chip">Server registry <em>(AES-256-GCM)</em></span>
+            <span class="chip">Prometheus / node_exporter</span>
+            <span class="chip">SSH playbook allow-list</span>
+          </div>
+          <p class="note">Passwords are encrypted at rest per workspace. Commands come only from a fixed, argument-validated
+            playbook set — arbitrary shell is never exposed.</p>
+        </article>
+      </div>
+    </div>
+
+    <div class="gate" role="note">
+      <div class="ico" aria-hidden="true">!</div>
+      <div>
+        <div class="t">Human confirmation gate</div>
+        <div class="d">Mutating playbooks (restart / start / stop) pause for an explicit Slack “Confirm”, and default to
+          <code>REMEDIATION_DRY_RUN</code> until a human approves.</div>
+      </div>
+    </div>
+
+    <div class="connector"><span class="seg"></span><span class="conn-label">SSH · allow-listed commands only</span><span class="seg"></span><span class="chev"></span></div>
+
+    <article class="layer reveal" data-accent="slate" style="animation-delay:.32s">
+      <div class="layer-head">
+        <span class="eyebrow">06 · Fleet</span>
+        <h2>Managed infrastructure</h2>
+        <span class="role">the customer's servers</span>
+      </div>
+      <div class="nodes">
+        <span class="chip">Linux hosts (SSH)</span>
+        <span class="chip">systemd services</span>
+        <span class="chip">Docker containers</span>
+        <span class="chip">node_exporter</span>
+      </div>
+    </article>
+  </section>
+
+  <footer class="legend">
+    <div>
+      <h3>Signal flow</h3>
+      <ul>
+        <li><span class="swatch" style="background:var(--blue)"></span> Request path (top → bottom)</li>
+        <li><span class="swatch" style="background:var(--green)"></span> Telemetry &amp; tool responses</li>
+        <li><span class="swatch" style="background:var(--amber)"></span> Human-in-the-loop checkpoint</li>
+      </ul>
+    </div>
+    <div>
+      <h3>Isolation boundary</h3>
+      <ul>
+        <li><span class="swatch" style="background:transparent;border:1.5px dashed var(--blue)"></span> One registry + MCP child per workspace</li>
+        <li><span class="swatch" style="background:var(--panel-2);border:1px solid var(--line)"></span> No data crosses tenants</li>
+      </ul>
+    </div>
+    <div>
+      <h3>Eligible technologies</h3>
+      <ul>
+        <li><span class="swatch" style="background:var(--blue)"></span> MCP server integration</li>
+        <li><span class="swatch" style="background:var(--green)"></span> Real-time Search API</li>
+        <li><span class="swatch" style="background:var(--blue-deep)"></span> Slack AI / Assistant</li>
+      </ul>
+    </div>
+  </footer>
+  <p class="foot">DevOps Healer · Slack Agent Builder Challenge · Track 3 — Agent for Organizations</p>
+</main>

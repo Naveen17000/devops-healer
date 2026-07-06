@@ -1,0 +1,40 @@
+# systemd unit for running DevOps Healer directly with Node (no Docker).
+#
+# Install:
+#   sudo useradd --system --home /opt/devops-healer --shell /usr/sbin/nologin devops-healer
+#   sudo cp -r <repo> /opt/devops-healer && cd /opt/devops-healer
+#   sudo -u devops-healer npm ci && sudo -u devops-healer npm run build
+#   sudo cp deploy/devops-healer.service /etc/systemd/system/
+#   sudo chown -R devops-healer:devops-healer /opt/devops-healer
+#   sudo systemctl daemon-reload && sudo systemctl enable --now devops-healer
+#   sudo systemctl status devops-healer   # check it's active
+#   journalctl -u devops-healer -f        # follow logs
+#
+# Requires Node 20+ on PATH and a filled-in /opt/devops-healer/.env.
+
+[Unit]
+Description=DevOps Healer — Slack DevOps agent (monitoring + remediation)
+Documentation=https://github.com/  # your repo URL
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=devops-healer
+Group=devops-healer
+WorkingDirectory=/opt/devops-healer
+EnvironmentFile=/opt/devops-healer/.env
+ExecStart=/usr/bin/env node dist/app.js
+Restart=on-failure
+RestartSec=5
+
+# --- hardening ---
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+# The app must write its registry + installations under data/.
+ReadWritePaths=/opt/devops-healer/data
+
+[Install]
+WantedBy=multi-user.target

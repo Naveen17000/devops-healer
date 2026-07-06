@@ -27,15 +27,21 @@ export type McpBridge = {
   close: () => Promise<void>;
 };
 
-export async function connectMcp(): Promise<McpBridge> {
+/**
+ * Connect an MCP child scoped to one workspace. The workspace key is passed as
+ * WORKSPACE_ID in the child's env; the registry-backed tools (`list_servers`,
+ * `run_playbook`) read it so they only ever see that workspace's servers.
+ */
+export async function connectMcp(workspace: string): Promise<McpBridge> {
   const { command, args } = serverLaunch();
 
   const client = await createMCPClient({
     transport: new StdioMCPTransport({
       command,
       args,
-      // Inherit env so the server sees PROMETHEUS_URL, REMEDIATION_DRY_RUN, etc.
-      env: process.env as Record<string, string>,
+      // Inherit env so the server sees PROMETHEUS_URL, REMEDIATION_DRY_RUN, etc.,
+      // plus the workspace this child is bound to.
+      env: { ...(process.env as Record<string, string>), WORKSPACE_ID: workspace },
     }),
   });
 

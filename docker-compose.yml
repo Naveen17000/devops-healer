@@ -1,0 +1,49 @@
+# DevOps Healer — deploy on a small/free VM with one command:
+#
+#   docker compose up -d --build
+#
+# Secrets come from .env (see .env.example). Data (server registry + OAuth
+# installations) persists in the `healer-data` volume across restarts/redeploys.
+#
+# Optional profiles:
+#   --profile demo     also run the mock Prometheus (zero real infra needed)
+#   --profile tunnel   also run a Cloudflare quick tunnel to get a public HTTPS
+#                      URL for the OAuth redirect (multi-workspace mode)
+
+services:
+  app:
+    build: .
+    image: devops-healer:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # HTTP port for /healthz + OAuth routes (keep in sync with the mapping below).
+      SLACK_OAUTH_PORT: "3000"
+    ports:
+      - "3000:3000"
+    volumes:
+      - healer-data:/app/data
+
+  # Zero-dependency mock Prometheus for a live demo without real infra.
+  # Enable with:  docker compose --profile demo up -d --build
+  # Then set PROMETHEUS_URL=http://mock-prom:9090 in .env.
+  mock-prom:
+    image: devops-healer:latest
+    profiles: ["demo"]
+    restart: unless-stopped
+    command: ["node", "dist/dev/mock-prometheus.js"]
+
+  # Public HTTPS URL for the OAuth redirect (multi-workspace installs) without a
+  # domain or open ports. Enable with:  docker compose --profile tunnel up -d
+  # Read the assigned https://…trycloudflare.com URL from:  docker compose logs tunnel
+  # then register <that-url>/slack/oauth_redirect in your Slack app.
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --url http://app:3000
+    depends_on:
+      - app
+
+volumes:
+  healer-data:

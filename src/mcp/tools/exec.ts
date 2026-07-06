@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { PLAYBOOKS, playbookList, runPlaybook } from '../../health/playbooks.js';
+import { DEFAULT_WORKSPACE } from '../../registry/workspace.js';
+
+/** Workspace this MCP child serves, injected by the agent when it spawns us. */
+const WORKSPACE = process.env.WORKSPACE_ID || DEFAULT_WORKSPACE;
 
 /**
  * Command-execution tools, constrained to the playbook allowlist. The agent can
@@ -41,7 +45,7 @@ export function registerExecTools(server: McpServer): void {
     },
     async ({ server: serverRef, playbook, service, port, container }) => {
       try {
-        const outcome = await runPlaybook(serverRef, playbook, { service, port, container });
+        const outcome = await runPlaybook(WORKSPACE, serverRef, playbook, { service, port, container });
         return {
           content: [{ type: 'text', text: JSON.stringify(outcome, null, 2) }],
           isError: outcome.result ? !outcome.result.ok && Boolean(outcome.result.error) : false,

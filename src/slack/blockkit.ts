@@ -10,9 +10,53 @@ function section(text: string): KnownBlock {
   return { type: 'section', text: { type: 'mrkdwn', text } };
 }
 
-/** The agent's free-form answer, rendered as markdown. */
+// Slack's `markdown` block accepts standard (GitHub-flavored) markdown and lets
+// Slack do the translation — so **bold**, headings, tables, fenced code and
+// [links](url) from the LLM render correctly instead of leaking raw syntax the
+// way a plain `mrkdwn` section would. Hard limit is 12,000 chars per block; we
+// chunk on paragraph boundaries a little under that.
+const MARKDOWN_LIMIT = 11_500;
+
+/** A markdown block (standard GFM, translated by Slack). */
+function markdown(text: string): KnownBlock {
+  return { type: 'markdown', text };
+}
+
+/** Split long markdown into ≤limit chunks, preferring paragraph then line breaks. */
+function chunkMarkdown(text: string, limit = MARKDOWN_LIMIT): string[] {
+  if (text.length <= limit) return [text];
+  const chunks: string[] = [];
+  let buf = '';
+  const flush = () => {
+    if (buf) chunks.push(buf);
+    buf = '';
+  };
+  for (const para of text.split(/\n\n+/)) {
+    const piece = buf ? `${buf}\n\n${para}` : para;
+    if (piece.length <= limit) {
+      buf = piece;
+      continue;
+    }
+    flush();
+    if (para.length <= limit) {
+      buf = para;
+      continue;
+    }
+    // A single paragraph longer than the limit — hard-wrap it.
+    for (let i = 0; i < para.length; i += limit) chunks.push(para.slice(i, i + limit));
+  }
+  flush();
+  return chunks;
+}
+
+/**
+ * The agent's free-form answer. The LLM emits standard markdown, so we render it
+ * through Slack `markdown` blocks (chunked for long replies) rather than a raw
+ * mrkdwn section — this is how AI apps like Claude keep formatting intact.
+ */
 export function answerBlocks(text: string): KnownBlock[] {
-  return [section(text)];
+  const clean = text.trim() || '_(no response)_';
+  return chunkMarkdown(clean).map(markdown);
 }
 
 /**

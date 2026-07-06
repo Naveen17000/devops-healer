@@ -8,7 +8,13 @@ A Slack-driven DevOps agent: monitoring + automated remediation in a conversatio
 - **UI:** Slack **Block Kit** + **Bolt for JavaScript/TypeScript**
 - **Dashboard:** Slack **App Home** tab to add/configure servers and watch live SSH connectivity + uptime
 
-Built for the *Slack Agent for Organizations* hackathon track.
+Built for the **New Slack Agent** hackathon track — a new Slack agent that
+automates DevOps workflows and surfaces intelligent infra insights inside Slack,
+using all three eligible technologies (MCP server integration, Real-Time Search,
+and Slack AI). It is also structured to qualify for the *Slack Agent for
+Organizations* track once installed across multiple workspaces — see
+[`SUBMISSION.md`](./SUBMISSION.md) for the submission dossier and the
+multi-workspace install guide.
 
 ## How it fits together
 
@@ -57,6 +63,30 @@ The Slack app is configured from [`manifest.json`](./manifest.json) (scopes, the
 ```bash
 npm run dev      # starts the Bolt app (Socket Mode) + spawns the MCP server
 ```
+
+### Deploy on a VM
+
+One command on any small/free Linux VM (Docker):
+
+```bash
+cp .env.example .env   # fill in tokens
+docker compose up -d --build
+curl localhost:3000/healthz   # {"status":"ok",...}
+```
+
+Full runbook (Docker + systemd, single- vs multi-workspace, OAuth tunnel/TLS,
+post-deploy checklist): [`docs/deploy.md`](./docs/deploy.md).
+
+### Auth modes
+
+- **Single-workspace** (default): set `SLACK_BOT_TOKEN` and go — simplest, ideal
+  for the *New Slack Agent* track.
+- **Multi-workspace OAuth**: set `SLACK_CLIENT_ID` + `SLACK_CLIENT_SECRET` +
+  `SLACK_STATE_SECRET` (leave `SLACK_BOT_TOKEN` blank). The app auto-detects
+  OAuth mode, serves an install flow at `/slack/install`, and serves every
+  workspace from one process — install it into the 5 workspaces required for the
+  *Slack Agent for Organizations* track. Full guide:
+  [`docs/multi-workspace-oauth.md`](./docs/multi-workspace-oauth.md).
 
 ### Server dashboard (App Home)
 

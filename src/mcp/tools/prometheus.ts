@@ -2,6 +2,10 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { instantQuery, scalarQuery } from '../../telemetry/prometheus.js';
 import { resolveServer } from '../../registry/store.js';
+import { DEFAULT_WORKSPACE } from '../../registry/workspace.js';
+
+/** Workspace this MCP child serves, injected by the agent when it spawns us. */
+const WORKSPACE = process.env.WORKSPACE_ID || DEFAULT_WORKSPACE;
 
 /** Strip characters that could break out of a PromQL label matcher. */
 function safeLabel(value: string): string {
@@ -51,7 +55,7 @@ export function registerPrometheusTools(server: McpServer): void {
     async ({ instance }) => {
       // If this matches a registered server, use its Prometheus label (falling
       // back to its host); otherwise treat the argument as a raw label.
-      const server = resolveServer(instance);
+      const server = resolveServer(WORKSPACE, instance);
       const label = server?.prometheusInstance ?? server?.host ?? instance;
       const i = safeLabel(label);
       try {

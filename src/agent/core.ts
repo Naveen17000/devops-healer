@@ -7,14 +7,20 @@ import { SYSTEM_PROMPT, withWorkspaceContext } from './prompts.js';
 /**
  * The agent core: Gemini (via the Vercel AI SDK) reasoning over MCP tools.
  *
- * The MCP bridge is connected once and reused across requests — spawning the
- * server per message would be wasteful. Call shutdownAgent() on process exit.
+ * There is one MCP bridge per workspace — each is a child process bound to that
+ * workspace's registry (WORKSPACE_ID), so the tools a request can call only ever
+ * see that workspace's servers. Bridges are connected lazily and reused across
+ * requests; spawning per message would be wasteful. Call shutdownAgent() on exit.
  */
-let bridgePromise: Promise<McpBridge> | null = null;
+const bridges = new Map<string, Promise<McpBridge>>();
 
-function getBridge(): Promise<McpBridge> {
-  if (!bridgePromise) bridgePromise = connectMcp();
-  return bridgePromise;
+function getBridge(workspace: string): Promise<McpBridge> {
+  let bridge = bridges.get(workspace);
+  if (!bridge) {
+    bridge = connectMcp(workspace);
+    bridges.set(workspace, bridge);
+  }
+  return bridge;
 }
 
 export interface AgentResult {
@@ -25,12 +31,14 @@ export interface AgentResult {
 
 export interface AgentInput {
   userText: string;
+  /** Workspace key — isolates which registry the tools resolve servers against. */
+  workspace: string;
   /** Optional workspace context fetched via Real-Time Search. */
   workspaceContext?: string;
 }
 
-export async function runAgent({ userText, workspaceContext }: AgentInput): Promise<AgentResult> {
-  const { tools } = await getBridge();
+export async function runAgent({ userText, workspace, workspaceContext }: AgentInput): Promise<AgentResult> {
+  const { tools } = await getBridge(workspace);
 
   const result = await generateText({
     model: google(config.GEMINI_MODEL),
@@ -54,9 +62,13 @@ export async function runAgent({ userText, workspaceContext }: AgentInput): Prom
  * that point the action is already decided, so we execute it deterministically
  * (and auditably) rather than asking the model again.
  */
-export async function callTool(name: string, args: Record<string, unknown>): Promise<string> {
-  const { tools } = await getBridge();
-  const tool = (tools as Record<string, { execute?: (a: unknown, o: unknown) => Promise<unknown> }>)[name];
+export async function callTool(
+  workspace: string,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<string> {
+  const { tools } = await getBridge(workspace);
+  const tool = (tools as unknown as Record<string, { execute?: (a: unknown, o: unknown) => Promise<unknown> }>)[name];
   if (!tool?.execute) {
     throw new Error(`Unknown or non-executable tool: ${name}`);
   }
@@ -74,8 +86,16 @@ export async function callTool(name: string, args: Record<string, unknown>): Pro
 }
 
 export async function shutdownAgent(): Promise<void> {
-  if (!bridgePromise) return;
-  const bridge = await bridgePromise;
-  await bridge.close();
-  bridgePromise = null;
+  const pending = [...bridges.values()];
+  bridges.clear();
+  await Promise.all(
+    pending.map(async (p) => {
+      try {
+        const bridge = await p;
+        await bridge.close();
+      } catch {
+        /* ignore — best-effort shutdown */
+      }
+    }),
+  );
 }

@@ -231,8 +231,12 @@ export interface RunPlaybookOutcome {
 /**
  * Resolve a server + playbook, validate args, and run it (unless it's a mutating
  * playbook and REMEDIATION_DRY_RUN is on, in which case we only report the plan).
+ *
+ * `ws` scopes server resolution to one workspace so a playbook can only ever run
+ * against a host registered in that workspace.
  */
 export async function runPlaybook(
+  ws: string,
   serverRef: string,
   id: string,
   args: PlaybookArgs = {},
@@ -243,7 +247,7 @@ export async function runPlaybook(
       `Unknown playbook "${id}". Allowed: ${Object.keys(PLAYBOOKS).join(', ')}.`,
     );
   }
-  const srv = resolveServer(serverRef);
+  const srv = resolveServer(ws, serverRef);
   if (!srv) throw new Error(`No server named "${serverRef}" in the registry.`);
 
   const command = pb.build(args); // validates args; throws on bad input

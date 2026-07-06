@@ -1,0 +1,49 @@
+# Fly.io deployment for DevOps Healer.
+#
+# IMPORTANT — Socket Mode requires exactly ONE instance. Two machines would each
+# open a Socket Mode connection and double-process every Slack event, and the
+# in-memory health monitor / open-Home state would split across them. So this is
+# pinned to a single always-on machine (auto_stop off, min & max = 1).
+#
+# The public https://<app>.fly.dev URL is the stable OAuth + install endpoint
+# judges use (replaces the ephemeral cloudflared tunnel).
+#
+# Change `app` to a globally-unique name if "devops-healer" is taken.
+
+app = "devops-healer"
+primary_region = "bom" # Mumbai; change to your nearest region
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+  SLACK_OAUTH_PORT = "3000"
+  # APP_BASE_URL is set after first deploy (once the .fly.dev hostname is known):
+  #   fly secrets set APP_BASE_URL=https://<app>.fly.dev
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  # Single always-on instance — do NOT enable autoscaling for a Socket Mode app.
+  auto_stop_machines = false
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "20s"
+    method = "GET"
+    path = "/healthz"
+
+# Persist the server registry + OAuth installations across deploys/restarts.
+[mounts]
+  source = "healer_data"
+  destination = "/app/data"
+
+[[vm]]
+  # 1GB is comfortable headroom: Node + one spawned MCP child per active workspace.
+  memory = "1gb"
+  cpu_kind = "shared"
+  cpus = 1
